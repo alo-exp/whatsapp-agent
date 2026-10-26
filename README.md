@@ -1,0 +1,80 @@
+# whatsapp-agent
+
+Local, fixed-allowlist WhatsApp monitoring using an existing [wacli](https://github.com/openclaw/wacli) linked-device store. A one-shot collector prepares private batches for human or agent review. A separate receiver supervisor keeps one approved synchronization process alive within explicit safety limits.
+
+This is a source checkout with Python standard-library scripts, not a hosted service. It sends no WhatsApp messages, creates no analysis schedule, and does not install or link wacli. The receiver deliberately synchronizes more broadly than the analysis allowlist; the allowlist restricts collector queries, not what WhatsApp delivers to the linked device.
+
+## Requirements and tested scope
+
+- Python 3.9 or newer and a POSIX filesystem supporting `flock`. There are no pip dependencies.
+- An independently installed wacli executable and an already authorized, authenticated local store.
+- The live receiver/SQLite contract has been tested on macOS with wacli **0.20.0**. macOS user LaunchAgents are supported. Linux offline test results do not establish Linux linked-device operation; Windows is not supported.
+- New wacli versions or database/event schema changes require validation before use. Do not automatically upgrade the live dependency.
+
+wacli's [documented macOS installation](https://github.com/openclaw/wacli/blob/v0.20.0/README.md) is `brew install openclaw/tap/wacli`. Verify the upstream source and choose the version deliberately. Linking requires the account owner's action-time approval and phone confirmation through the supported local flow. Never paste QR data, session keys, or browser storage into chat or Git. This repository does not automate pairing.
+
+## Inspect and test a clean checkout
+
+```sh
+git clone https://github.com/alo-exp/whatsapp-agent.git
+cd whatsapp-agent
+python3 -m unittest discover -s tests -v
+python3 fixed-monitor.py --help
+python3 receiver_supervisor.py --help
+```
+
+The repository is private by default; access requires authorization. Tests use temporary synthetic stores and fake or disposable helper processes. They must not read a real account, dump inherited environments, or contact WhatsApp.
+
+## Configure an existing deployment
+
+Keep the source checkout separate from **all** account data. Create an owner-only private store and a private configuration file outside Git. Adapt the schema in [examples/agent-config.synthetic.json](examples/agent-config.synthetic.json); the example is intentionally inert. Use absolute paths (or `~`, expanded for the local user), including the actual wacli executable. Keep the monitoring directory inside the guarded store. Private directories must be mode `700`, and sensitive files must be mode `600`.
+
+Build an explicit approved allowlist with the shape shown in [examples/allowlist.synthetic.json](examples/allowlist.synthetic.json). It must contain at least one unique chat. Obtain real stable chat JIDs locally only with the account owner's permission; do not upload them. Pin the exact allowlist bytes with SHA-256:
+
+```sh
+python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' /absolute/private/allowlist.json
+```
+
+Put that digest in `allowlist_sha256`. Optional expected group/direct-chat counts add a deployment-specific check. Missing, empty, malformed, changed, or invalid scope/configuration blocks collection; there is no all-chat fallback. A changed approved scope requires deliberate configuration/state review, not deletion of the old checkpoint.
+
+Select a configuration explicitly with `--config /absolute/private/agent-config.json`, or set `WHATSAPP_AGENT_CONFIG` locally. Without either, scripts look for `agent-config.json` beside their source. No real configuration is included here.
+
+## Two agents, one acknowledgment owner
+
+By default the collector is an **observer**. It can inspect an existing pending batch but does not create batches, acknowledge, initialize state, or advance a cursor:
+
+```sh
+python3 fixed-monitor.py --config /absolute/private/agent-config.json
+```
+
+Only one designated agent/operator uses the configured owner label. For example, with `acknowledgment_owner` set to `primary`:
+
+```sh
+python3 fixed-monitor.py --config /absolute/private/agent-config.json --owner primary --limit 200
+# Review the complete private packet returned above before the next command.
+python3 fixed-monitor.py --config /absolute/private/agent-config.json --owner primary --ack EXACT_BATCH_ID
+```
+
+The owner label is a cooperative operating rule, **not an authentication credential or protection against another process running as the same OS user**. Do not give two independent agents ownership. The file lock serializes operations, but it does not decide who has reviewed a batch. Separate durable consumers are not implemented. An observer with no pending batch waits for the owner; it does not independently query fresh message history.
+
+The first owner run on a genuinely new state uses a bounded recent baseline: at most ten messages per chat, the requested overall limit, and a 24-hour window by default. This is not an exhaustive history import. Never point an existing deployment at a new monitoring directory to obtain a fresh baseline inadvertently.
+
+## Receiver and operation
+
+See [the runbook](docs/RUNBOOK.md) before deploying or resuming a receiver. `receiver_supervisor.py` uses the same approved follow/download-media/normal-presence settings as the qualified deployment. Starting it is an explicit operational action, separate from reading a batch. `launchagent.py` renders a macOS plist for review; it does not install or load jobs.
+
+The default total allocated-store guard is **5 GiB**, configurable deliberately through `storage_limit_bytes`. It is a sampled safety limit, not a filesystem quota. Authentication failures, operator pauses, security failures, persistent halts, storage exhaustion, and real counter timeouts fail closed. No data is automatically deleted. A genuine safety halt is not silently cleared by a retry.
+
+Sleep, shutdown, logout and network loss can interrupt receipt. A user LaunchAgent is not a guarantee of uninterrupted monitoring. Continuous receipt and periodic agent analysis are different activities; this project creates neither a cloud endpoint nor a recurring analysis job.
+
+## Handover and security
+
+- [Copy-paste handover template](docs/HANDOVER.md)
+- [Operator runbook and recovery limits](docs/RUNBOOK.md)
+- [Privacy, security and publication boundary](SECURITY.md)
+
+This repository contains only reusable code, documentation and synthetic fixtures. Local deployment appendices, real allowlists, message packets, account databases, media, credentials and logs must remain outside the checkout and Git history.
+
+## Licensing
+
+No license has been selected for this project's original code. Repository access or publication does not itself grant an open-source license; the owner must choose one before wider redistribution. wacli is a separate external dependency under its [upstream MIT license](https://github.com/openclaw/wacli/blob/v0.20.0/LICENSE); its source or binary is not vendored here.

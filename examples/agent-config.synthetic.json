@@ -1,0 +1,11 @@
+{
+  "store": "/absolute/private-whatsapp-store",
+  "wacli": "/absolute/bin/wacli",
+  "storage_limit_bytes": 5368709120,
+  "allowlist": "/absolute/private-whatsapp-store/allowlist.json",
+  "allowlist_sha256": "8b8ee2fb6dda3beb8bf65914da189904347568246e7729edfa866a2abb3473c0",
+  "monitoring_dir": "/absolute/private-whatsapp-store/monitoring",
+  "acknowledgment_owner": "primary",
+  "expected_groups": 1,
+  "expected_direct_chats": 1
+}

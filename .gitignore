@@ -1,0 +1,24 @@
+# Runtime and account data must live outside this source checkout.
+.env
+.env.*
+agent-config.json
+*private*
+*.db
+*.db-*
+*.sqlite*
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.ndjson
+state.json
+batch-*.json
+sessions/
+media/
+runtime/
+monitoring-private/
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
