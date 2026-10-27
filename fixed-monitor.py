@@ -10,6 +10,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -118,6 +119,13 @@ def load_scope(settings):
     return entries
 
 
+def _valid_event_ms(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
 def receiver_health(settings):
     """Require authenticated continuous ownership and catch-up for this process."""
     store = settings.store
@@ -152,6 +160,7 @@ def receiver_health(settings):
             'sync --follow --download-media' not in owners[0][1]):
             raise CollectorError('Exactly one continuous receiver is required.')
         connected, epoch, last_offline = False, None, None
+        reconnect_start, candidate, reverse_start, terminal_ts = None, None, None, None
         terminal = {'disconnected', 'logged_out', 'temporary_ban', 'stream_replaced',
                     'connect_failure', 'client_outdated', 'stale_connection', 'stale',
                     'reconnecting', 'stopped', 'stopping'}
@@ -160,17 +169,44 @@ def receiver_health(settings):
                 try:
                     event = json.loads(line)
                 except ValueError:
+                    candidate = None
                     continue
                 if not isinstance(event, dict):
+                    candidate = None
                     continue
-                if event.get('event') == 'connected':
-                    connected, epoch, last_offline = True, event.get('ts'), None
-                elif event.get('event') in terminal:
-                    connected = False
-                elif event.get('event') == 'offline_sync_completed':
-                    last_offline = event.get('ts')
-        if (not connected or type(epoch) not in (int, float) or
-            type(last_offline) not in (int, float) or last_offline < epoch):
+                kind, event_ms = event.get('event'), event.get('ts')
+                if not isinstance(kind, str) or (kind not in terminal and
+                        kind not in ('connected', 'offline_sync_completed')):
+                    candidate = None
+                    continue
+                valid_ms = _valid_event_ms(event_ms)
+                if kind in terminal:
+                    connected, epoch, last_offline = False, None, None
+                    candidate, reverse_start = None, None
+                    reconnect_start = (event_ms if kind == 'reconnecting' and valid_ms and
+                                       (terminal_ts is None or event_ms >= terminal_ts) else None)
+                    terminal_ts = event_ms if valid_ms else None
+                elif not valid_ms:
+                    connected, epoch, last_offline = False, None, None
+                    reconnect_start, candidate, reverse_start = None, None, None
+                elif kind == 'connected':
+                    # SDK callbacks can finish catch-up before Connected. This is a
+                    # conservative policy ceiling, not an upstream timing guarantee:
+                    # only an adjacent pair in an explicit reconnect attempt qualifies.
+                    reverse_start = (reconnect_start if candidate is not None and
+                                     reconnect_start is not None and
+                                     reconnect_start <= candidate <= event_ms and
+                                     event_ms - candidate <= 250 else None)
+                    connected, epoch = True, event_ms
+                    last_offline = candidate if reverse_start is not None else None
+                    reconnect_start, candidate = None, None
+                elif connected:
+                    last_offline, candidate, reverse_start = event_ms, None, None
+                else:
+                    candidate = (event_ms if reconnect_start is not None and
+                                 event_ms >= reconnect_start else None)
+        if (not connected or not _valid_event_ms(epoch) or not _valid_event_ms(last_offline) or
+            (last_offline < epoch and reverse_start is None)):
             raise CollectorError('Latest connection/offline catch-up evidence incomplete.')
         elapsed = subprocess.check_output(
             ['/bin/ps', '-p', owners[0][0], '-o', 'etime='], text=True, timeout=10).strip()
@@ -178,7 +214,8 @@ def receiver_health(settings):
         seconds = int(days) * 86400 + sum(
             int(value) * 60 ** index for index, value in enumerate(reversed(clock.split(':'))))
         started = datetime.datetime.now(datetime.timezone.utc).timestamp() - seconds
-        if epoch / 1000 < started - 3:
+        evidence_times = (epoch, last_offline) + ((reverse_start,) if reverse_start is not None else ())
+        if any(event_ms / 1000 < started - 3 for event_ms in evidence_times):
             raise CollectorError('Connection event belongs to an earlier receiver process.')
         heartbeat_path = store / 'HEARTBEAT'
         heartbeat = heartbeat_path.read_text().strip() if heartbeat_path.exists() else None

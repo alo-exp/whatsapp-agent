@@ -298,5 +298,179 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
 
+    def test_same_pid_new_connection_epoch_preserves_cursor_before_packet_write(self):
+        self.add(ALLOWED, 'synthetic-new-message')
+        snapshots = iter([{'receiver_pid': 321, 'connected_event_ms': 1000},
+                          {'receiver_pid': 321, 'connected_event_ms': 1002}])
+        self.collector.health = lambda: next(snapshots)
+        with self.assertRaisesRegex(m.CollectorError, 'Receiver changed'):
+            self.collect()
+        self.assertFalse((self.private / 'state.json').exists())
+        self.assertEqual(list(self.private.glob('batch*')), [])
+
+
+class ReceiverHealthOrderTests(unittest.TestCase):
+    """Connection evidence tests never contact a receiver or real account."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.settings = Settings(store=self.root, wacli='/usr/local/bin/wacli',
+                                 allowlist=self.root / 'synthetic-scope.json',
+                                 allowlist_sha256='a' * 64,
+                                 monitoring_dir=self.root / 'monitoring-private',
+                                 acknowledgment_owner='primary')
+        self.current = datetime.datetime(2030, 1, 1, tzinfo=datetime.timezone.utc)
+        self.current_ms = int(self.current.timestamp() * 1000)
+        self.epoch = self.current_ms - 5000
+        current = self.current
+        class Clock(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current if tz is not None else current.replace(tzinfo=None)
+        self.clock = patch.object(m.datetime, 'datetime', Clock)
+        self.environment = patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}, clear=True)
+        self.clock.start()
+        self.environment.start()
+
+    def tearDown(self):
+        self.environment.stop()
+        self.clock.stop()
+        self.tmp.cleanup()
+
+    def event(self, kind, offset=0):
+        return {'event': kind, 'ts': self.epoch + offset}
+
+    def health(self, records):
+        (self.root / 'sync-events.private.ndjson').write_text('\n'.join(
+            record if isinstance(record, str) else json.dumps(record) for record in records))
+        def output(args, **kwargs):
+            if args[0] == self.settings.wacli:
+                return json.dumps({'data': {'authenticated': True, 'lock_held': True,
+                                            'lock_owner_pid': 321}})
+            if '-axo' in args:
+                return '321 {} --store {} sync --follow --download-media\n'.format(
+                    self.settings.wacli, self.root)
+            if '-p' in args:
+                return '01:00\n'
+            self.fail('Unexpected external command in synthetic health fixture')
+        with patch.object(m.subprocess, 'check_output', side_effect=output):
+            return m.receiver_health(self.settings)
+
+    def test_same_process_reconnect_accepts_adjacent_reverse_completion(self):
+        result = self.health([self.event('disconnected', -1214),
+                              self.event('reconnecting', -1212),
+                              self.event('offline_sync_completed', -2),
+                              self.event('connected')])
+        self.assertEqual(result['receiver_pid'], 321)
+        self.assertEqual(result['connected_event_ms'], self.epoch)
+        self.assertEqual(result['offline_sync_completed_ms'], self.epoch - 2)
+
+    def test_normal_and_equal_timestamp_pairs_remain_healthy(self):
+        for records in ([self.event('connected'), self.event('offline_sync_completed', 2)],
+                        [self.event('connected'), self.event('offline_sync_completed')],
+                        [self.event('reconnecting', -10), self.event('offline_sync_completed'),
+                         self.event('connected')]):
+            with self.subTest(order=[item['event'] for item in records]):
+                self.assertEqual(self.health(records)['receiver_pid'], 321)
+
+    def test_reverse_pair_has_explicit_conservative_250ms_ceiling(self):
+        accepted = [self.event('reconnecting', -1000),
+                    self.event('offline_sync_completed', -250), self.event('connected')]
+        self.assertEqual(self.health(accepted)['offline_sync_completed_ms'], self.epoch - 250)
+        with self.assertRaises(m.CollectorError):
+            self.health([self.event('reconnecting', -1000),
+                         self.event('offline_sync_completed', -251), self.event('connected')])
+
+    def test_reverse_pair_requires_a_current_reconnect_attempt(self):
+        for prefix in ([], [self.event('disconnected', -10)]):
+            with self.subTest(boundary=bool(prefix)):
+                with self.assertRaises(m.CollectorError):
+                    self.health(prefix + [self.event('offline_sync_completed', -2),
+                                          self.event('connected')])
+
+    def test_no_completion_crosses_a_terminal_or_reconnecting_boundary(self):
+        terminal = ('disconnected', 'logged_out', 'temporary_ban', 'stream_replaced',
+                    'connect_failure', 'client_outdated', 'stale_connection', 'stale',
+                    'reconnecting', 'stopped', 'stopping')
+        for kind in terminal:
+            with self.subTest(event=kind):
+                with self.assertRaises(m.CollectorError):
+                    self.health([self.event('reconnecting', -20),
+                                 self.event('offline_sync_completed', -10),
+                                 self.event(kind, -5), self.event('connected')])
+
+    def test_old_epoch_catchup_is_not_reused_and_latest_disconnect_blocks(self):
+        normal = [self.event('connected'), self.event('offline_sync_completed', 2)]
+        reverse = [self.event('reconnecting', -10),
+                   self.event('offline_sync_completed', -2), self.event('connected')]
+        for records in (normal, reverse):
+            for last in ('connected', 'disconnected', 'reconnecting'):
+                with self.subTest(previous=records[0]['event'], latest=last):
+                    with self.assertRaises(m.CollectorError):
+                        self.health(records + [self.event(last, 10)])
+
+    def test_reverse_adjacency_cannot_bridge_unknown_or_malformed_records(self):
+        for record in ('{broken', '', [], {'event': 'unrelated', 'ts': self.epoch - 1}):
+            with self.subTest(record_type=type(record).__name__):
+                with self.assertRaises(m.CollectorError):
+                    self.health([self.event('reconnecting', -10),
+                                 self.event('offline_sync_completed', -2), record,
+                                 self.event('connected')])
+
+    def test_relevant_malformed_nonfinite_and_nonpositive_timestamps_fail_closed(self):
+        for invalid in (None, True, '123', [], float('nan'), float('inf'),
+                        float('-inf'), 0, -1):
+            for kind in ('connected', 'offline_sync_completed'):
+                records = [self.event('connected'), self.event('offline_sync_completed', 2)]
+                records[0 if kind == 'connected' else 1]['ts'] = invalid
+                with self.subTest(event=kind, value_type=type(invalid).__name__):
+                    with self.assertRaises(m.CollectorError):
+                        self.health(records)
+            with self.subTest(event='reconnecting', value_type=type(invalid).__name__):
+                with self.assertRaises(m.CollectorError):
+                    self.health([{'event': 'reconnecting', 'ts': invalid},
+                                 self.event('offline_sync_completed', -2), self.event('connected')])
+
+    def test_nonmonotonic_connection_evidence_fails_closed(self):
+        cases = [
+            [self.event('connected'), self.event('offline_sync_completed', -1)],
+            [self.event('reconnecting', -10), self.event('offline_sync_completed', 2),
+             self.event('connected')],
+            [self.event('reconnecting', -1), self.event('offline_sync_completed', -2),
+             self.event('connected')],
+            [self.event('disconnected', -9), self.event('reconnecting', -10),
+             self.event('offline_sync_completed', -2), self.event('connected')],
+        ]
+        for index, records in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(m.CollectorError):
+                    self.health(records)
+
+    def test_prior_process_evidence_cannot_satisfy_current_owner(self):
+        too_old = self.current_ms - 120000
+        floor = self.current_ms - 63000  # Existing start-time tolerance: 60s etime + 3s.
+        cases = [
+            [{'event': 'connected', 'ts': too_old},
+             {'event': 'offline_sync_completed', 'ts': too_old + 2}],
+            [{'event': 'reconnecting', 'ts': too_old},
+             self.event('offline_sync_completed', -2), self.event('connected')],
+            [{'event': 'reconnecting', 'ts': floor - 2},
+             {'event': 'offline_sync_completed', 'ts': floor - 1},
+             {'event': 'connected', 'ts': floor + 1}],
+        ]
+        for index, records in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(m.CollectorError):
+                    self.health(records)
+
+
+    def test_normal_completion_does_not_require_global_writer_timestamp_order(self):
+        result = self.health([self.event('connected'), self.event('unrelated', -10),
+                              self.event('offline_sync_completed', 2),
+                              self.event('offline_sync_completed', 1)])
+        self.assertEqual(result['offline_sync_completed_ms'], self.epoch + 1)
+
+
 if __name__ == '__main__':
     unittest.main()
