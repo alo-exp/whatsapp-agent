@@ -28,3 +28,41 @@ jobs:
         run: python3 --version
       - name: Offline synthetic tests
         run: python3 -m unittest discover -s tests -v
+
+  preview-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/preview-payload
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: tools/preview-payload/go.sum
+      - name: Existing system Python
+        run: /usr/bin/python3 --version
+      - name: Formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal/sendpreview)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Offline synthetic preview tests
+        run: go test ./... -count=1
+      - name: Race checks
+        run: go test -race ./... -count=1
+      - name: Static checks
+        run: go vet ./...
+      - name: Verify module checksums
+        run: go mod verify
+      - name: Build file-only payload tool
+        run: go build -o "$RUNNER_TEMP/preview-payload" ./cmd/preview-payload

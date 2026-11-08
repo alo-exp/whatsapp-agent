@@ -59,6 +59,14 @@ The owner label is a cooperative operating rule, **not an authentication credent
 
 The first owner run on a genuinely new state uses a bounded recent baseline: at most ten messages per chat, the requested overall limit, and a 24-hour window by default. This is not an exhaustive history import. Never point an existing deployment at a new monitoring directory to obtain a fresh baseline inadvertently.
 
+## Optional local preview payload tool
+
+[tools/preview-payload](tools/preview-payload/README.md) is a separate Go module that fetches public link-preview data and writes a local protobuf payload. It has no WhatsApp account access or send operation and is not part of the receiver or collector. The monitoring scripts do not require Go.
+
+For strictly validated YouTube video links, the tool uses the existing system Python to fetch only official metadata and thumbnail resources, with certificate validation, public-address pinning, bounded responses and an owned subprocess deadline. Other links retain the upstream safe Go fetch path. See the tool README for requirements, generic build/run commands, limits and tradeoffs.
+
+Real live metadata/JPEG retrieval and payload generation have passed local qualification. Actual WhatsApp client preview rendering remains unverified. Building this tool does not replace the installed sender, deploy a receiver, or create an analysis job.
+
 ## Receiver and operation
 
 See [the runbook](docs/RUNBOOK.md) before deploying or resuming a receiver. `receiver_supervisor.py` uses the same approved follow/download-media/normal-presence settings as the qualified deployment. Starting it is an explicit operational action, separate from reading a batch. `launchagent.py` renders a macOS plist for review; it does not install or load jobs.
@@ -77,4 +85,4 @@ This repository contains only reusable code, documentation and synthetic fixture
 
 ## Licensing
 
-No license has been selected for this project's original code. Repository access or publication does not itself grant an open-source license; the owner must choose one before wider redistribution. wacli is a separate external dependency under its [upstream MIT license](https://github.com/openclaw/wacli/blob/v0.20.0/LICENSE); its source or binary is not vendored here.
+No license has been selected for this project's original code. Repository access or publication does not itself grant an open-source license; the owner must choose one before wider redistribution. The monitor uses wacli as a separate external dependency under its [upstream MIT license](https://github.com/openclaw/wacli/blob/v0.20.0/LICENSE). The optional preview tool vendors two unmodified upstream preview source/test files under that license; their attribution and pinned provenance are retained in [UPSTREAM-LICENSE](tools/preview-payload/UPSTREAM-LICENSE) and [UPSTREAM.md](tools/preview-payload/UPSTREAM.md). No wacli binary is included.

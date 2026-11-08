@@ -24,6 +24,14 @@ Configuration/scope errors, uncertain packet provenance, receiver health failure
 
 The storage guard measures complete allocated usage of the entire store. It excludes no media, packet, session, log or runtime subtree. A running counter times out after 30 seconds; an already-exited child gets at most one 0.5-second output-drain attempt. Complete output, successful exit and empty diagnostics remain required. A single disappearing-entry error permits one full recount; partial totals are never accepted. The sampled guard can overshoot briefly during active downloads or scheduling delays.
 
+## Optional preview payload tool
+
+The independent `tools/preview-payload` module never reads an account store or connects to WhatsApp. Its YouTube helper receives only a validated video ID and deadline; message text remains local. The helper uses fixed official HTTPS resources, validated literal public IPs, certificate/hostname checks, bounded HTTP and process output, and cancellation/reaping of its owned child. It exposes no arbitrary URL, interpreter, proxy or trust override. Non-YouTube links retain the original safe Go transport.
+
+The helper uses the existing system Python and its default trust store, which can differ from Go's; no trust or OS network settings are changed. Treat generated protobufs as private because they contain supplied message text. Keep payloads, fetched images, real URLs used for qualification, logs and runtime data outside version control. Repository examples and CI tests use synthetic fixtures; CI does not contact video services or WhatsApp.
+
+Actual WhatsApp client rendering remains unverified. This source module is not a deployment or a replacement for an installed sender.
+
 ## Reporting a problem
 
 Report sanitized symptoms, versions, event reason codes and timings privately to the repository owner. Do not attach raw account files, message packets, environment dumps or credentials to GitHub issues or CI artifacts. No public security-report endpoint or third-party telemetry is configured by this project.
