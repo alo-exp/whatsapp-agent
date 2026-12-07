@@ -279,6 +279,16 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["stderr"], subprocess.PIPE)
         self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
 
+    def test_one_timeout_can_recover_after_a_complete_recount(self):
+        timeout = subprocess.TimeoutExpired("fixture du", 30)
+        self.run_disk_fixtures([timeout, self.disk_result(kib=2048)])
+        self.assertEqual(len(self.children), 1)
+        probes = [e for e in self.events() if e["event"] in
+                  ("storage_probe_retry", "storage_probe_recovered")]
+        self.assertEqual([(e["event"], e["reason"]) for e in probes],
+                         [("storage_probe_retry", "timeout"),
+                          ("storage_probe_recovered", "timeout")])
+
     def test_repeated_disappearing_entry_never_accepts_partial_total(self):
         failure = self.disk_result(1, kib=1, error="du: %s/transient: No such file or directory\n" % self.store)
         run = self.run_disk_fixtures([failure, failure])
@@ -300,7 +310,7 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 run = self.run_disk_fixtures([result])
                 self.assertEqual(len(self.calls), 0)
-                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_count, 2 if reason == "storage_probe_timeout" else 1)
                 self.assertEqual(self.halt()["reason"], reason)
                 self.assertNotIn("private", self.halt()["reason"])
                 health = (self.store / "receiver-supervisor.private.ndjson").read_text()
@@ -451,8 +461,8 @@ class SupervisorTests(unittest.TestCase):
              patch("receiver_supervisor.STORAGE_PROBE_SLICE", 0.02, create=True), \
              patch("receiver_supervisor.subprocess.Popen", side_effect=self.helper_probe_factory(3, helpers)):
             self.assertEqual(self.supervisor(usage=None, clock=None, wait=None).run(), 0)
-        self.assertEqual(len(helpers), 1)
-        self.assertIsNotNone(helpers[0].poll())
+        self.assertEqual(len(helpers), 2)
+        self.assertTrue(all(helper.poll() is not None for helper in helpers))
         self.assertEqual(len(self.calls), 0)
         self.assertEqual(self.halt()["reason"], "storage_probe_timeout")
 

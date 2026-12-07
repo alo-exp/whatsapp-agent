@@ -397,13 +397,17 @@ class Supervisor:
             raise Stop("existing_halt")
 
     def _sample_usage(self):
+        retry_reason = None
         for attempt in (1, 2):
             try:
                 used = self.usage()
             except StorageProbeError as exc:
                 self._local_controls()
-                if exc.reason == "storage_probe_entry_disappeared" and attempt == 1:
-                    self._record("storage_probe_retry", reason="entry_disappeared", attempt=2)
+                if attempt == 1 and exc.reason in (
+                        "storage_probe_entry_disappeared", "storage_probe_timeout"):
+                    retry_reason = ("timeout" if exc.reason == "storage_probe_timeout"
+                                    else "entry_disappeared")
+                    self._record("storage_probe_retry", reason=retry_reason, attempt=2)
                     self._local_controls()
                     continue
                 reason = ("storage_probe_entry_disappeared_repeated" if
@@ -418,7 +422,7 @@ class Supervisor:
             if not isinstance(used, int) or isinstance(used, bool) or used < 0:
                 raise Halt("storage_check_failed")
             if attempt == 2:
-                self._record("storage_probe_recovered", reason="entry_disappeared", attempt=2)
+                self._record("storage_probe_recovered", reason=retry_reason, attempt=2)
             return used
 
     def _controls(self, force_storage=False):
