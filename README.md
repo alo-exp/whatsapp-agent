@@ -2,7 +2,7 @@
 
 Local, fixed-allowlist WhatsApp monitoring using an existing [wacli](https://github.com/openclaw/wacli) linked-device store. A one-shot collector prepares private batches for human or agent review. A separate receiver supervisor keeps one approved synchronization process alive within explicit safety limits.
 
-This is a source checkout with Python standard-library scripts, not a hosted service. It sends no WhatsApp messages, creates no analysis schedule, and does not install or link wacli. The receiver deliberately synchronizes more broadly than the analysis allowlist; the allowlist restricts collector queries, not what WhatsApp delivers to the linked device.
+This is a source checkout with Python standard-library monitoring scripts, not a hosted service. The monitoring scripts send no WhatsApp messages, create no analysis schedule, and do not install or link wacli. A separate opt-in Go library supports explicitly authorized preview-required group sends using an existing connected client; it is not invoked by monitoring. The receiver deliberately synchronizes more broadly than the analysis allowlist; the allowlist restricts collector queries, not what WhatsApp delivers to the linked device.
 
 ## Requirements and tested scope
 
@@ -61,11 +61,13 @@ The first owner run on a genuinely new state uses a bounded recent baseline: at 
 
 ## Optional local preview payload tool
 
-[tools/preview-payload](tools/preview-payload/README.md) is a separate Go module that fetches public link-preview data and writes a local protobuf payload. It has no WhatsApp account access or send operation and is not part of the receiver or collector. The monitoring scripts do not require Go.
+[tools/preview-payload](tools/preview-payload/README.md) is a separate Go module. Its command fetches public link-preview data and writes a local protobuf payload without account access or sending. Its optional [requiredsend library](tools/preview-payload/requiredsend/README.md) accepts an existing authenticated connected client, requires bounded YouTube metadata and an uploaded thumbnail, and fails before the message send if preview preparation fails. The module is not part of the receiver or collector. The monitoring scripts do not require Go.
 
 For strictly validated YouTube video links, the tool uses the existing system Python to fetch only official metadata and thumbnail resources, with certificate validation, public-address pinning, bounded responses and an owned subprocess deadline. Other links retain the upstream safe Go fetch path. See the tool README for requirements, generic build/run commands, limits and tradeoffs.
 
-Real live metadata/JPEG retrieval and payload generation have passed local qualification. Actual WhatsApp client preview rendering remains unverified. Building this tool does not replace the installed sender, deploy a receiver, or create an analysis job.
+Real live metadata/JPEG retrieval and payload generation have passed local qualification. Actual WhatsApp client preview rendering remains unverified. The new send library has been tested with fake upload/send methods, not a real WhatsApp upload or recipient. Building this module does not integrate it into the installed sender, deploy a receiver, or create an analysis job.
+
+For an explicitly authorized future post, the additive [operational preview command](tools/wacli-preview/README.md) calls this pipeline through an existing authenticated client. It requires exclusive store ownership, exact group-name verification and a saved message ID; it does not delegate, retry or replace the receiver. The local command has passed non-sending tests. Real upload and client rendering remain unverified.
 
 ## Receiver and operation
 

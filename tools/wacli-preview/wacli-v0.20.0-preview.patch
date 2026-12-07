@@ -1,0 +1,463 @@
+diff --git a/cmd/wacli/send.go b/cmd/wacli/send.go
+--- a/cmd/wacli/send.go
++++ b/cmd/wacli/send.go
+@@ -27,6 +27,7 @@
+ 		Short: "Send messages",
+ 	}
+ 	cmd.AddCommand(newSendTextCmd(flags))
++	cmd.AddCommand(newSendPreviewCmd(flags))
+ 	cmd.AddCommand(newSendFileCmd(flags))
+ 	cmd.AddCommand(newSendStickerCmd(flags))
+ 	cmd.AddCommand(newSendVoiceCmd(flags))
+diff --git a/cmd/wacli/send_preview.go b/cmd/wacli/send_preview.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/wacli/send_preview.go
+@@ -0,0 +1,160 @@
++package main
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/alo-exp/whatsapp-agent/tools/preview-payload/requiredsend"
++	"github.com/openclaw/wacli/internal/app"
++	"github.com/openclaw/wacli/internal/lock"
++	"github.com/openclaw/wacli/internal/out"
++	"github.com/spf13/cobra"
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/types"
++)
++
++type previewCommandSession interface {
++	Check(context.Context, requiredsend.Request, string) error
++	Send(context.Context, requiredsend.Request) (whatsmeow.SendResponse, error)
++	Persist(context.Context, requiredsend.Request, whatsmeow.SendResponse) error
++	Close()
++}
++type previewSessionOpener func(context.Context, *rootFlags) (previewCommandSession, error)
++
++func newSendPreviewCmd(flags *rootFlags) *cobra.Command {
++	return newSendPreviewCmdWith(flags, openPreviewCommandSession)
++}
++
++func newSendPreviewCmdWith(flags *rootFlags, open previewSessionOpener) *cobra.Command {
++	var to, expectedName, text, id string
++	wait := 5 * time.Second
++	cmd := &cobra.Command{Use: "preview", Short: "Send group text only with a prepared uploaded YouTube preview", Args: cobra.NoArgs}
++	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
++		if err := flags.requireWritable(); err != nil {
++			return err
++		}
++		if strings.TrimSpace(flags.storeDir) == "" && strings.TrimSpace(flags.account) == "" {
++			return fmt.Errorf("send preview requires an explicit --store or --account")
++		}
++		if strings.TrimSpace(expectedName) == "" || len(expectedName) > 1024 || wait < 0 || wait > 30*time.Second {
++			return fmt.Errorf("expected group name and post-send wait between 0 and 30s required")
++		}
++		jid, err := types.ParseJID(to)
++		if err != nil || jid.String() != to {
++			return fmt.Errorf("--to must be the exact verified group JID")
++		}
++		req := requiredsend.Request{Recipient: jid, MessageID: types.MessageID(id), Text: text}
++		if _, err := requiredsend.ValidateRequest(req); err != nil {
++			return err
++		}
++		ctx, cancel := withTimeout(cmd.Context(), flags)
++		defer cancel()
++		session, err := open(ctx, flags)
++		if err != nil {
++			return err
++		}
++		defer session.Close()
++		if err := session.Check(ctx, req, expectedName); err != nil {
++			return err
++		}
++		// No runSendOperation and no delegation: this path cannot retry a possibly
++		// accepted send or silently fall back to an older receiver's text sender.
++		response, err := session.Send(ctx, req)
++		if err != nil {
++			return err
++		}
++		storeErr := session.Persist(ctx, req, response)
++		if storeErr != nil {
++			fmt.Fprintln(cmd.ErrOrStderr(), "warning: accepted send could not be saved locally; inspect the saved message ID before retrying")
++		}
++		waitForPostSendRetryReceipts(ctx, wait)
++		result := map[string]any{"sent": true, "to": req.Recipient.String(), "id": response.ID, "preview_prepared": true, "thumbnail_uploaded": true, "rendering": "unverified"}
++		if storeErr != nil {
++			result["store_warning"] = "accepted send not saved locally; do not resend without reconciliation"
++		}
++		if flags.asJSON {
++			return out.WriteJSON(cmd.OutOrStdout(), result)
++		}
++		fmt.Fprintf(cmd.OutOrStdout(), "Sent with uploaded preview to %s (id %s); client rendering unverified\n", req.Recipient, response.ID)
++		return nil
++	}
++	cmd.Flags().StringVar(&to, "to", "", "exact verified group JID (no name or phone resolution)")
++	cmd.Flags().StringVar(&expectedName, "expect-group-name", "", "exact expected live group name")
++	cmd.Flags().StringVar(&id, "message-id", "", "unique message ID already saved in the caller's operation journal")
++	cmd.Flags().StringVar(&text, "message", "", "exact approved text; first URL must be a supported YouTube video")
++	cmd.Flags().DurationVar(&wait, "post-send-wait", 5*time.Second, "connection grace after accepted send (0–30s)")
++	return cmd
++}
++
++type nativePreviewSession struct {
++	app  *app.App
++	lock *lock.Lock
++}
++
++func openPreviewCommandSession(ctx context.Context, flags *rootFlags) (previewCommandSession, error) {
++	storeDir, err := resolveStoreDir(flags)
++	if err != nil {
++		return nil, err
++	}
++	for _, name := range []string{"session.db", "wacli.db"} {
++		info, statErr := os.Lstat(filepath.Join(storeDir, name))
++		if statErr != nil || !info.Mode().IsRegular() {
++			return nil, fmt.Errorf("existing regular account databases required; no store created or session opened")
++		}
++	}
++	a, lk, err := newApp(ctx, flags, true, false)
++	if err != nil {
++		return nil, fmt.Errorf("preview send requires exclusive store ownership; no delegation attempted: %w", err)
++	}
++	s := &nativePreviewSession{app: a, lock: lk}
++	if err := a.EnsureAuthed(ctx); err != nil {
++		s.Close()
++		return nil, fmt.Errorf("existing account is unavailable or unauthenticated; no pairing attempted")
++	}
++	if err := a.Connect(ctx, false, nil); err != nil {
++		s.Close()
++		return nil, fmt.Errorf("existing account connection failed; no send attempted")
++	}
++	return s, nil
++}
++
++func (s *nativePreviewSession) Check(ctx context.Context, req requiredsend.Request, name string) error {
++	_, err := s.app.DB().GetMessage(req.Recipient.String(), string(req.MessageID))
++	if err == nil {
++		return fmt.Errorf("message ID already recorded locally; no send attempted")
++	}
++	if !errors.Is(err, sql.ErrNoRows) {
++		return fmt.Errorf("could not verify message ID; no send attempted")
++	}
++	info, err := s.app.WA().GetGroupInfo(ctx, req.Recipient)
++	if err != nil || info == nil || info.JID != req.Recipient || info.Name != name {
++		return fmt.Errorf("live group verification failed; no upload or send attempted")
++	}
++	if info.IsEphemeral || info.DisappearingTimer != 0 {
++		return fmt.Errorf("preview command does not support disappearing-message groups; no send attempted")
++	}
++	return nil
++}
++func (s *nativePreviewSession) Send(ctx context.Context, req requiredsend.Request) (whatsmeow.SendResponse, error) {
++	bridge, ok := s.app.WA().(interface {
++		SendRequiredPreview(context.Context, requiredsend.Request) (whatsmeow.SendResponse, error)
++	})
++	if !ok {
++		return whatsmeow.SendResponse{}, fmt.Errorf("required-preview sender unavailable; no fallback attempted")
++	}
++	return bridge.SendRequiredPreview(ctx, req)
++}
++func (s *nativePreviewSession) Persist(ctx context.Context, req requiredsend.Request, response whatsmeow.SendResponse) error {
++	now := response.Timestamp
++	if now.IsZero() {
++		now = time.Now().UTC()
++	}
++	return persistOutboundText(ctx, s.app, req.Recipient, string(response.ID), req.Text, now)
++}
++func (s *nativePreviewSession) Close() { closeApp(s.app, s.lock) }
+diff --git a/cmd/wacli/send_preview_test.go b/cmd/wacli/send_preview_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/wacli/send_preview_test.go
+@@ -0,0 +1,197 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/alo-exp/whatsapp-agent/tools/preview-payload/requiredsend"
++	"github.com/openclaw/wacli/internal/lock"
++	"go.mau.fi/whatsmeow"
++)
++
++func TestPreviewCommandIsRegistered(t *testing.T) {
++	cmd := newSendCmd(&rootFlags{})
++	for _, child := range cmd.Commands() {
++		if child.Name() == "preview" {
++			return
++		}
++	}
++	t.Fatal("preview-required operational send command is missing")
++}
++
++type fakePreviewSession struct {
++	checkErr, sendErr, persistErr   error
++	checks, sends, persists, closed int
++	request                         requiredsend.Request
++	expectedName                    string
++}
++
++func (f *fakePreviewSession) Check(_ context.Context, req requiredsend.Request, name string) error {
++	f.checks++
++	f.request = req
++	f.expectedName = name
++	return f.checkErr
++}
++func (f *fakePreviewSession) Send(_ context.Context, req requiredsend.Request) (whatsmeow.SendResponse, error) {
++	f.sends++
++	f.request = req
++	return whatsmeow.SendResponse{ID: req.MessageID}, f.sendErr
++}
++func (f *fakePreviewSession) Persist(_ context.Context, _ requiredsend.Request, _ whatsmeow.SendResponse) error {
++	f.persists++
++	return f.persistErr
++}
++func (f *fakePreviewSession) Close() { f.closed++ }
++
++func previewArgs() []string {
++	return []string{"--to", "1234567890@g.us", "--expect-group-name", "Synthetic Group", "--message-id", "SYNTHETIC_CLI_ID", "--message", "https://youtu.be/Synthetic01\n\nExact synthetic text. ", "--post-send-wait", "0"}
++}
++
++func TestPreviewCommandUsesRequiredPipelineAndReportsRenderingUnverified(t *testing.T) {
++	f := &fakePreviewSession{}
++	opens := 0
++	flags := &rootFlags{storeDir: "synthetic-store", asJSON: true, timeout: time.Second}
++	cmd := newSendPreviewCmdWith(flags, func(context.Context, *rootFlags) (previewCommandSession, error) { opens++; return f, nil })
++	var stdout, stderr bytes.Buffer
++	cmd.SetOut(&stdout)
++	cmd.SetErr(&stderr)
++	cmd.SetArgs(previewArgs())
++	if err := cmd.Execute(); err != nil {
++		t.Fatalf("required-preview command failed: %v", err)
++	}
++	if opens != 1 || f.checks != 1 || f.sends != 1 || f.persists != 1 || f.closed != 1 || f.expectedName != "Synthetic Group" || f.request.Text != "https://youtu.be/Synthetic01\n\nExact synthetic text. " {
++		t.Fatalf("pipeline not used exactly once: %#v", f)
++	}
++	var result struct {
++		Data struct {
++			Sent              bool   `json:"sent"`
++			ID                string `json:"id"`
++			PreviewPrepared   bool   `json:"preview_prepared"`
++			ThumbnailUploaded bool   `json:"thumbnail_uploaded"`
++			Rendering         string `json:"rendering"`
++		} `json:"data"`
++	}
++	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
++		t.Fatal(err)
++	}
++	if !result.Data.Sent || result.Data.ID != "SYNTHETIC_CLI_ID" || !result.Data.PreviewPrepared || !result.Data.ThumbnailUploaded || result.Data.Rendering != "unverified" {
++		t.Fatalf("misleading success: %s", stdout.String())
++	}
++}
++
++func TestPreviewCommandFailuresDoNotFallbackOrRetry(t *testing.T) {
++	for _, stage := range []string{"open", "group_check", "preparation", "uncertain_send"} {
++		t.Run(stage, func(t *testing.T) {
++			f := &fakePreviewSession{}
++			openErr := error(nil)
++			switch stage {
++			case "open":
++				openErr = errors.New("exclusive store lock unavailable")
++			case "group_check":
++				f.checkErr = errors.New("group mismatch")
++			case "preparation":
++				f.sendErr = requiredsend.ErrPreparation
++			case "uncertain_send":
++				f.sendErr = requiredsend.ErrUncertainSend
++			}
++			cmd := newSendPreviewCmdWith(&rootFlags{storeDir: "synthetic-store", timeout: time.Second}, func(context.Context, *rootFlags) (previewCommandSession, error) {
++				if openErr != nil {
++					return nil, openErr
++				}
++				return f, nil
++			})
++			cmd.SetArgs(previewArgs())
++			cmd.SetOut(&bytes.Buffer{})
++			cmd.SetErr(&bytes.Buffer{})
++			if err := cmd.Execute(); err == nil {
++				t.Fatal("failure accepted")
++			}
++			if f.sends > 1 || f.persists != 0 || (stage == "group_check" && f.sends != 0) || (stage != "open" && f.closed != 1) {
++				t.Fatalf("fallback, retry or lost cleanup: %#v", f)
++			}
++		})
++	}
++}
++
++func TestPreviewCommandValidationPrecedesOpeningAccount(t *testing.T) {
++	for _, name := range []string{"read_only", "read_only_env", "no_explicit_account", "missing_name", "invalid_group", "invalid_url", "missing_id", "negative_wait", "too_long_wait"} {
++		t.Run(name, func(t *testing.T) {
++			flags := &rootFlags{storeDir: "synthetic-store", timeout: time.Second}
++			args := previewArgs()
++			opens := 0
++			switch name {
++			case "read_only":
++				flags.readOnly = true
++			case "read_only_env":
++				t.Setenv("WACLI_READONLY", "1")
++			case "no_explicit_account":
++				flags.storeDir = ""
++			case "missing_name":
++				args[3] = ""
++			case "invalid_group":
++				args[1] = "1234567890@s.whatsapp.net"
++			case "invalid_url":
++				args[7] = "https://example.test/"
++			case "missing_id":
++				args[5] = ""
++			case "negative_wait":
++				args[9] = "-1s"
++			case "too_long_wait":
++				args[9] = "31s"
++			}
++			cmd := newSendPreviewCmdWith(flags, func(context.Context, *rootFlags) (previewCommandSession, error) {
++				opens++
++				return &fakePreviewSession{}, nil
++			})
++			cmd.SetArgs(args)
++			cmd.SetOut(&bytes.Buffer{})
++			cmd.SetErr(&bytes.Buffer{})
++			if err := cmd.Execute(); err == nil || opens != 0 {
++				t.Fatalf("invalid arguments opened an account: err=%v opens=%d", err, opens)
++			}
++		})
++	}
++}
++
++func TestPreviewCommandStoreLockDoesNotDelegateOrCreateSession(t *testing.T) {
++	dir := t.TempDir()
++	for _, name := range []string{"session.db", "wacli.db"} {
++		if err := os.WriteFile(filepath.Join(dir, name), []byte("synthetic; never opened"), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	lk, err := lock.Acquire(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer lk.Release()
++	cmd := newSendPreviewCmd(&rootFlags{storeDir: dir, timeout: time.Second})
++	cmd.SetArgs(previewArgs())
++	cmd.SetOut(&bytes.Buffer{})
++	cmd.SetErr(&bytes.Buffer{})
++	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no delegation") {
++		t.Fatalf("must refuse busy store: %v", err)
++	}
++	data, err := os.ReadFile(filepath.Join(dir, "session.db"))
++	if err != nil || string(data) != "synthetic; never opened" {
++		t.Fatal("busy-store check opened account session")
++	}
++}
++
++func TestPreviewCommandMissingAccountNeverCreatesStore(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "absent-account")
++	_, err := openPreviewCommandSession(context.Background(), &rootFlags{storeDir: dir, timeout: time.Second})
++	if err == nil {
++		t.Fatal("missing account accepted")
++	}
++	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
++		t.Fatal("missing-account command created store files")
++	}
++}
+diff --git a/internal/wa/send_preview.go b/internal/wa/send_preview.go
+new file mode 100644
+--- /dev/null
++++ b/internal/wa/send_preview.go
+@@ -0,0 +1,17 @@
++package wa
++
++import (
++	"context"
++
++	"github.com/alo-exp/whatsapp-agent/tools/preview-payload/requiredsend"
++	"go.mau.fi/whatsmeow"
++)
++
++// SendRequiredPreview reuses this wrapper's existing authenticated connection.
++// It does not create a client, open an account store, reconnect or retry.
++func (c *Client) SendRequiredPreview(ctx context.Context, req requiredsend.Request) (whatsmeow.SendResponse, error) {
++	c.mu.Lock()
++	client := c.client
++	c.mu.Unlock()
++	return requiredsend.Send(ctx, client, req)
++}
+diff --git a/internal/wa/send_preview_test.go b/internal/wa/send_preview_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/wa/send_preview_test.go
+@@ -0,0 +1,17 @@
++package wa
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/alo-exp/whatsapp-agent/tools/preview-payload/requiredsend"
++)
++
++func TestRequiredPreviewBridgeDoesNotCreateOrConnectClient(t *testing.T) {
++	c := &Client{}
++	_, err := c.SendRequiredPreview(context.Background(), requiredsend.Request{})
++	if !errors.Is(err, requiredsend.ErrPreparation) || c.client != nil || c.container != nil {
++		t.Fatalf("bridge must require the existing connected client: %v", err)
++	}
++}
+diff --git a/docs/send.md b/docs/send.md
+--- a/docs/send.md
++++ b/docs/send.md
+@@ -5,6 +5,25 @@
+ `wacli send` requires authentication, a live connection, and writable mode. Send attempts are bounded and retry once after reconnect for known stale-session/usync timeout failures. `Sent to ...` and JSON `sent: true` mean WhatsApp accepted the send request and returned a message ID; they do not confirm recipient delivery. After a successful send, wacli keeps the connection alive briefly so whatsmeow can handle retry receipts from devices that could not decrypt the first copy. Repeated send commands within 5 seconds print a stderr warning so tight loops make WhatsApp rate-limit/account-risk visible.
+ 
+ When `sync --follow` is already running for the same store, send commands delegate the send to that running process instead of opening a second WhatsApp session. This keeps scripts usable while continuous sync owns the store lock.
++
++## Preview-required local extension
++
++This isolated build adds `send preview` for an explicitly authorized group post:
++
++```sh
++wacli-preview-required --store /absolute/existing/private-store --json send preview \
++  --to '1234567890@g.us' --expect-group-name 'Synthetic Group' \
++  --message-id 'SYNTHETIC_UNIQUE_JOURNALED_ID' \
++  --message 'https://youtu.be/Synthetic01'
++```
++
++Replace the synthetic placeholders only after recipient and post approval. The caller must journal the unique message ID before invoking this command. Unlike the ordinary commands above, this extension does **not** delegate to a running sync process and does **not** use the reconnect/send retry wrapper. It requires exclusive ownership of the existing store. Follow the deployment's approved singleton handover, complete-store storage check, pause/halt checks and receiver-restoration procedure; do not stop a receiver or clear a halt merely to run it.
++
++The first URL must be a strictly supported HTTPS YouTube video. A bounded official-resource provider prepares a validated title and JPEG, then uploads a high-resolution thumbnail and attaches the inline JPEG plus upload reference fields. Any preview fetch, image validation, upload or group-verification failure blocks the message send. There is no plain-text fallback. Group JID and expected live name must match, the message ID must not already exist locally, and the group must not have a disappearing-message timer. Replies, mentions, direct chats and edits are outside this first extension.
++
++Success reports preview preparation and thumbnail upload acknowledgment separately from client rendering, which remains unverified. If a send is uncertain, inspect the journaled message ID before another attempt. A failed local persistence step after acceptance is reported as a warning on a successful send, so it cannot be mistaken for permission to resend. Local ID checks are not durable cross-process deduplication or an exactly-once guarantee.
++
++No account is linked or created by this command. `--read-only` and `WACLI_READONLY=1` reject it before opening a store. An explicit `--store` or `--account` is required. The installed sender and receiver are not replaced by building this extension.
+ 
+ ## Commands
+ 
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,8 @@
+ # Changelog
+ 
+ ## Unreleased
++
++- Local extension: add opt-in `send preview` with bounded YouTube metadata/JPEG retrieval, required uploaded thumbnails, exact group-name verification, explicit journaled message IDs and fail-closed preparation. It requires exclusive store ownership, does not delegate or retry, and does not replace an installed receiver. Actual client rendering remains unverified.
+ 
+ ## 0.20.0 - 2026-09-30
+ 

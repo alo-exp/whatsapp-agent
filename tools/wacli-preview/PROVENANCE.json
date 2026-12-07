@@ -1,0 +1,34 @@
+{
+  "upstream_repository": "https://github.com/openclaw/wacli",
+  "base_tag": "v0.20.0",
+  "base_commit": "a4f23eef7395473931e3a44c93eacd6ebebdc313",
+  "patch_sha256": "4aa8694b3f18c5e64f63c7ba61ddbe0527c1c1a1b7b31e5944f2018ba1f4f21f",
+  "local_library_module": "github.com/alo-exp/whatsapp-agent/tools/preview-payload",
+  "files": {
+    "cmd/wacli/send.go": "1cc52e549facfc1fd4d1d43b2d71cdfa2f79adea66f04f4bf74923dc5a0ba435",
+    "cmd/wacli/send_preview.go": "b782152316a142283fa68ab2486130928122cc3d883ae1311ca9629bcde50013",
+    "cmd/wacli/send_preview_test.go": "66d341e4a587989ede7260ce8656bc380d8a7ecfdb96f8c60d52eebb8950aae1",
+    "internal/wa/send_preview.go": "77a8c453b6180197275f2f9dd7b5e51e6818413a955c06f26874ce2dd52e1a37",
+    "internal/wa/send_preview_test.go": "72dd028c4822a7ac90000c889cf4653c7a95f2336b5ce2c193b77e1e213652a6",
+    "docs/send.md": "d3b5e2306466976c9cafb3eab1f99dd96c97c7f11873b1f446b22647688dbe96",
+    "CHANGELOG.md": "85460b9dad6ed157527897d559e8e22e8b7e2803427e4ff96f934f5ebad52740"
+  },
+  "whatsapp_live_test": "not performed",
+  "installation": "additive binary only; existing sender and receiver unchanged",
+  "qualified_local_build": {
+    "version": "0.20.0-preview-required-local",
+    "binary_sha256": "ccc0cc197322e1eded208147e30f20cfae1bc4aea760179e92a6e754dd5b2232",
+    "platform": "darwin-arm64",
+    "go": "1.27.3",
+    "plain_go_cases_passed": 1430,
+    "fts_go_cases_passed": 1458,
+    "command_race_cases_passed": 20,
+    "vet": "passed",
+    "module_verification": "passed",
+    "node_documentation_tests": "passed",
+    "docs_site": "passed",
+    "real_whatsapp_uploads": 0,
+    "real_whatsapp_sends": 0,
+    "rendering": "unverified"
+  }
+}

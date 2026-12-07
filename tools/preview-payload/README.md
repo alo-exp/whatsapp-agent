@@ -1,6 +1,6 @@
 # Preview payload builder
 
-`preview-payload` fetches public link metadata and writes a local WhatsApp protobuf message containing the exact supplied text, matched URL, title and JPEG thumbnail when available. It prepares a file only: it does not send messages, connect to WhatsApp, access an account store, install a sender or deploy anything. See the repository [README](../../README.md) and [security policy](../../SECURITY.md).
+The `preview-payload` command fetches public link metadata and writes a local WhatsApp protobuf message containing the exact supplied text, matched URL, title and JPEG thumbnail when available. The command prepares a file only: it does not send messages, connect to WhatsApp, access an account store, install a sender or deploy anything. The separate opt-in [`requiredsend` Go package](requiredsend/README.md) provides a preview-required send operation for callers that already own a connected authenticated client. See the repository [README](../../README.md) and [security policy](../../SECURITY.md).
 
 ## Requirements and build
 
@@ -18,7 +18,7 @@ mkdir -p .build
 go build -o .build/preview-payload ./cmd/preview-payload
 ```
 
-The tests use synthetic fixtures and local test servers; they do not fetch live video metadata or use a WhatsApp account. The Go suite also runs the Python helper's offline security tests. CI runs the offline suite and build on Linux and macOS; those checks do not establish live provider compatibility.
+The tests use synthetic fixtures, fake upload/send clients and local test servers; they do not fetch live video metadata or use a WhatsApp account. The Go suite also runs the Python helper's offline security tests. CI runs the offline suite and build on Linux and macOS; those checks do not establish live provider compatibility or WhatsApp rendering.
 
 ## Write a payload
 
@@ -41,7 +41,7 @@ Strict HTTPS video links on `youtube.com/watch`, `www.youtube.com/watch` and `yo
 
 The embedded helper receives only a validated video ID. It can request only the two fixed official resources, resolves approved hosts once, connects to validated public IP addresses, verifies TLS certificates and hostnames, requires TLS 1.2 or newer, and refuses redirects. Metadata is limited to 64 KiB and JPEG data to 300 KiB. Go validates metadata identity, duplicate JSON keys, complete JPEG decoding and dimensions no greater than 2048 pixels per side. Both requests share a ten-second context. The owned subprocess runs with isolated Python flags and a minimal environment, has bounded stdout and stderr, and is cancelled and reaped on failure or timeout.
 
-Live payload generation was qualified on macOS arm64 using system Python 3.9.6 with LibreSSL 2.8.3: three selected public videos produced the expected titles and JPEG thumbnails. This does not verify how an actual WhatsApp client will render a sent message. The underlying Go TCP connection issue observed in that environment remains unresolved; the fixed-resource Python path is a bounded workaround for the supported video links. Python and Go use different network and certificate trust implementations, so this qualification does not establish compatibility on every host. The tool makes no OS network or trust-store changes.
+Live payload generation was qualified on macOS arm64 using system Python 3.9.6 with LibreSSL 2.8.3: selected public videos produced the expected titles and JPEG thumbnails. This does not verify how an actual WhatsApp client will render a sent message. An earlier Go TCP connection issue was observed in that environment; a later reproduction connected successfully but rejected YouTube HTML over the unchanged upstream 1 MiB limit. The fixed-resource Python path avoids fetching the full video page and preserves the existing bounds. Python and Go use different network and certificate trust implementations, so this qualification does not establish compatibility on every host. The tool makes no OS network or trust-store changes.
 
 ## Provenance and licensing
 

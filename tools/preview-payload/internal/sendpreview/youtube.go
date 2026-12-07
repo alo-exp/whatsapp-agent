@@ -27,6 +27,13 @@ const (
 var videoIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 var shareIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
+// IsSupportedYouTubeURL reports whether raw enters the fixed-resource provider.
+// It performs no network request and never accepts arbitrary thumbnail hosts.
+func IsSupportedYouTubeURL(raw string) bool {
+	_, ok := youtubeID(raw)
+	return ok
+}
+
 // youtubeID accepts only unambiguous HTTPS video links; it never resolves hosts.
 func youtubeID(raw string) (string, bool) {
 	if len(raw) > 2048 || strings.ContainsAny(raw, "%#\\") {
