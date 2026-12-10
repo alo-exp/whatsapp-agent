@@ -195,8 +195,10 @@ def receiver_health(settings):
                     # only an adjacent pair in an explicit reconnect attempt qualifies.
                     reverse_start = (reconnect_start if candidate is not None and
                                      reconnect_start is not None and
-                                     reconnect_start <= candidate <= event_ms and
-                                     event_ms - candidate <= 250 else None)
+                                     reconnect_start <= min(candidate, event_ms) and
+                                     # The producer timestamps before serializing writes.
+                                     # Live replay logged completion first with a +1 ms stamp.
+                                     -1 <= event_ms - candidate <= 250 else None)
                     connected, epoch = True, event_ms
                     last_offline = candidate if reverse_start is not None else None
                     reconnect_start, candidate = None, None

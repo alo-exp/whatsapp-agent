@@ -366,6 +366,14 @@ class ReceiverHealthOrderTests(unittest.TestCase):
         self.assertEqual(result['connected_event_ms'], self.epoch)
         self.assertEqual(result['offline_sync_completed_ms'], self.epoch - 2)
 
+    def test_current_reconnect_accepts_one_ms_writer_order_inversion(self):
+        result = self.health([self.event('disconnected', -1042),
+                              self.event('reconnecting', -1041),
+                              self.event('offline_sync_completed', 1),
+                              self.event('connected')])
+        self.assertEqual(result['connected_event_ms'], self.epoch)
+        self.assertEqual(result['offline_sync_completed_ms'], self.epoch + 1)
+
     def test_normal_and_equal_timestamp_pairs_remain_healthy(self):
         for records in ([self.event('connected'), self.event('offline_sync_completed', 2)],
                         [self.event('connected'), self.event('offline_sync_completed')],
