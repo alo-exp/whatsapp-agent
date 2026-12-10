@@ -306,9 +306,10 @@ class Supervisor:
         if not isinstance(wacli, str) or not wacli or "\0" in wacli or not Path(wacli).is_absolute():
             raise ConfigError("Receiver executable must be absolute.")
         self.wacli = wacli
-        self.storage_limit_bytes = BUDGET if storage_limit_bytes is None else storage_limit_bytes
-        if type(self.storage_limit_bytes) is not int or self.storage_limit_bytes <= 0:
-            raise ConfigError("Receiver storage budget must be a positive integer.")
+        self.storage_limit_bytes = BUDGET if settings is None and storage_limit_bytes is None else storage_limit_bytes
+        if self.storage_limit_bytes is not None and (
+                type(self.storage_limit_bytes) is not int or self.storage_limit_bytes <= 0):
+            raise ConfigError("Receiver storage budget must be a positive integer or null.")
         self.doctor = doctor or (lambda: readonly_doctor(self.store, self.wacli))
         self.launch = launch or subprocess.Popen
         self.usage = usage or (lambda: store_usage(self.store, check=self._local_controls,
@@ -427,6 +428,8 @@ class Supervisor:
 
     def _controls(self, force_storage=False):
         self._local_controls()
+        if self.storage_limit_bytes is None:
+            return
         if force_storage or self.clock() >= self.next_storage_check:
             used = self._sample_usage()
             self.next_storage_check = self.clock() + self.sample_interval

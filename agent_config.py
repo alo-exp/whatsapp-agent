@@ -19,7 +19,7 @@ class Settings:
     allowlist_sha256: str
     monitoring_dir: Path
     acknowledgment_owner: str
-    storage_limit_bytes: int = 5 * 1024 ** 3
+    storage_limit_bytes: Optional[int] = 5 * 1024 ** 3
     expected_groups: Optional[int] = None
     expected_direct_chats: Optional[int] = None
 
@@ -77,8 +77,8 @@ def load_config(path=None):
                for candidate in (private_path, _resolved(private_path))):
             raise ConfigError('Private data paths must be outside the source directory.')
     budget = data.get('storage_limit_bytes', 5 * 1024 ** 3)
-    if type(budget) is not int or budget <= 0:
-        raise ConfigError('Storage budget must be a positive integer.')
+    if budget is not None and (type(budget) is not int or budget <= 0):
+        raise ConfigError('Storage budget must be a positive integer or null.')
     sha = data['allowlist_sha256']
     if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', sha):
         raise ConfigError('Allowlist digest invalid.')

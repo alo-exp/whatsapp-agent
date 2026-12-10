@@ -73,7 +73,7 @@ For an explicitly authorized future post, the additive [operational preview comm
 
 See [the runbook](docs/RUNBOOK.md) before deploying or resuming a receiver. `receiver_supervisor.py` uses the same approved follow/download-media/normal-presence settings as the qualified deployment. Starting it is an explicit operational action, separate from reading a batch. `launchagent.py` renders a macOS plist for review; it does not install or load jobs.
 
-The default total allocated-store guard is **5 GiB**, configurable deliberately through `storage_limit_bytes`. It is a sampled safety limit, not a filesystem quota. Authentication failures, operator pauses, security failures, persistent halts, storage exhaustion, and real counter timeouts fail closed. No data is automatically deleted. A genuine safety halt is not silently cleared by a retry.
+The default total allocated-store guard is **5 GiB**, configurable deliberately through `storage_limit_bytes`. It is a sampled safety limit, not a filesystem quota. An operator can explicitly set `"storage_limit_bytes": null` to remove the app cap and skip its recursive store counts. The host can still run out of disk space; monitor free space independently in uncapped mode. Authentication failures, operator pauses, security failures, persistent halts, storage exhaustion, and real counter timeouts fail closed. No data is automatically deleted. A genuine safety halt is not silently cleared by a retry.
 
 Sleep, shutdown, logout and network loss can interrupt receipt. A user LaunchAgent is not a guarantee of uninterrupted monitoring. Continuous receipt and periodic agent analysis are different activities; this project creates neither a cloud endpoint nor a recurring analysis job.
 

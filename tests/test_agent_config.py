@@ -50,6 +50,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.acknowledgment_owner, 'primary')
         self.assertFalse(settings.allowlist.exists())
 
+    def test_explicit_null_disables_storage_budget(self):
+        self.assertIsNone(self.api().load_config(self.write(storage_limit_bytes=None)).storage_limit_bytes)
+
     def test_missing_empty_and_malformed_config_fail_closed(self):
         api = self.api()
         for content in (None, '', '{}', '[]', '{broken'):

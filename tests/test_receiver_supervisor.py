@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from agent_config import ConfigError, Settings
 
 from receiver_supervisor import Halt, Stop, StorageProbeError, Supervisor, store_usage
@@ -186,6 +186,25 @@ class SupervisorTests(unittest.TestCase):
         Supervisor(settings=settings, doctor=self.doctor, launch=self.launch, usage=lambda: 4096).run()
         self.assertEqual(len(self.calls), 0)
         self.assertEqual(self.halt()["reason"], "storage_limit")
+
+    def test_uncapped_run_never_scans_storage(self):
+        usage = Mock(side_effect=AssertionError("uncapped run must not scan"))
+        supervisor = Supervisor(settings=self.configured_settings(storage_limit_bytes=None),
+                                doctor=self.doctor, launch=self.launch, usage=usage,
+                                clock=self.clock, wait=self.clock.wait)
+        self.assertEqual(supervisor.run(), 0)
+        self.assertEqual(len(self.calls), 1)
+        usage.assert_not_called()
+
+    def test_uncapped_run_retains_authentication_controls(self):
+        usage = Mock(side_effect=AssertionError("uncapped run must not scan"))
+        self.doctor_result["authenticated"] = False
+        supervisor = Supervisor(settings=self.configured_settings(storage_limit_bytes=None),
+                                doctor=self.doctor, launch=self.launch, usage=usage)
+        supervisor.run()
+        self.assertEqual(self.halt()["reason"], "authentication_required")
+        self.assertEqual(self.calls, [])
+        usage.assert_not_called()
 
     def test_explicit_receiver_inputs_reject_relative_paths_and_invalid_budgets(self):
         for changes in ({"store": "relative"}, {"wacli": "relative/wacli"},
