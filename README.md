@@ -4,6 +4,12 @@ Local, fixed-allowlist WhatsApp monitoring using an existing [wacli](https://git
 
 This is a source checkout with Python standard-library monitoring scripts, not a hosted service. The monitoring scripts send no WhatsApp messages, create no analysis schedule, and do not install or link wacli. A separate opt-in Go library supports explicitly authorized preview-required group sends using an existing connected client; it is not invoked by monitoring. The receiver deliberately synchronizes more broadly than the analysis allowlist; the allowlist restricts collector queries, not what WhatsApp delivers to the linked device.
 
+## Start here
+
+- [User help](help/README.md): check an existing deployment and understand review results.
+- [Maintainer documentation](docs/README.md): architecture, configuration, operations, testing and release.
+- [Handoff for shafqatevo](handoffs/HANDOFF-shafqatevo.md): take over usage and development safely.
+
 ## Requirements and tested scope
 
 - Python 3.9 or newer and a POSIX filesystem supporting `flock`. There are no pip dependencies.

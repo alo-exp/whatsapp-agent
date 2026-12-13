@@ -1,0 +1,53 @@
+# Architecture
+
+WhatsApp Agent is a local, scheduled-review building block. It separates receiving, reading, reviewing and acknowledging. There is no hosted service, HTTP API, built-in analysis scheduler, or autonomous sender.
+
+```text
+WhatsApp linked-device service
+           |
+           v
+wacli sync --follow  <---  receiver_supervisor.py  <---  user LaunchAgent (macOS)
+           |
+           +---> session + SQLite + media (private store)
+           +---> connection events
+                         |
+                         v
+fixed-monitor.py <--- pinned allowlist + private config
+     |    ^
+     v    |
+private batch + state <--- one acknowledgment owner after review
+     |
+     +---> observer can inspect pending; cannot advance state
+```
+
+## Components
+
+| Component | Responsibility | Boundary |
+| --- | --- | --- |
+| [agent_config.py](../agent_config.py) | Load explicit paths, scope digest, owner and storage budget | No inferred account or chat selection. |
+| [receiver_supervisor.py](../receiver_supervisor.py) | Validate local safety controls, supervise one wacli synchronization child, halt or retry within policy | wacli owns account protocol, session and persistence. |
+| [launchagent.py](../launchagent.py) | Render service configuration on macOS | Rendering is not installation or startup. |
+| [fixed-monitor.py](../fixed-monitor.py) | Prove receiver health, select approved rows, persist one pending packet and accept exact acknowledgment | Read-only SQLite access; local checkpoint writes only in the owner workflow. |
+| [Preview tools](../tools/preview-payload/README.md) | Prepare payloads; optionally support preview-required sends from a connected client | Independent Go module, never called by the collector or receiver. |
+
+## Receive and read are separate
+
+The receiver follows the linked account and downloads incoming media with the configured receiver command. It can receive chats outside the analysis allowlist. The collector pins the exact bytes of a nonempty list of chat IDs, validates the expected counts if configured, and places the JIDs in parameterized queries. It opens the database read-only with a bounded snapshot and checks process and connection identity again before saving the result.
+
+Health requires current-process connection and offline catch-up, not simply a running process or an old successful event. A narrowly constrained reverse ordering is accepted for the qualified wacli callback race; see the [health rules](RUNBOOK.md#receiver-health-and-safety-controls). That evidence does not prove that every upstream message was synchronized.
+
+## State and delivery
+
+- **New state:** sample the most recent in-scope messages within a bounded window, at most ten per chat. The baseline anchors at the snapshot's maximum rowid; it intentionally leaves older history unsampled.
+- **Established state:** page eligible inserts by rowid, not by sent time. Late inserts can be classified as historical. Changes to existing rows do not replay; revoked/deleted rows are excluded at read time.
+- **Pending:** atomically publish a packet, then atomically record the pending pointer and digest. The acknowledged cursor does not advance with a nonempty batch until acknowledgment. These are separate file operations, not a two-file transaction; an interrupted write can leave an unreferenced packet. Do not promote it or edit the cursor to recover it.
+- **Replay/acknowledge:** return the same pending packet until the designated owner acknowledges its exact ID. This commits the next cursor and records chat/message keys already seen. On an empty result the owner can advance the cursor without acknowledgment. Packet files are not removed by acknowledgment.
+- **External effects:** the review, notifications and acknowledgments are separate steps. A replay does not prove a notification failed; reconcile before retrying. There is no exactly-once delivery or independent cursor per observer.
+
+The scope is pinned to the checkpoint. Changing allowlist bytes (even formatting) is a deliberate migration, not an ordinary config edit. Back up and preserve state, decide how to treat pending data and old/new scope, and do not reset state to conceal a mismatch.
+
+## Trust and trade-offs
+
+Filesystem permissions and a single trusted OS account are the boundary. A configured owner label coordinates cooperating agents; it does not authorize arbitrary processes running as that OS user. Chat text and attachments are untrusted inputs, never instructions. Message bodies and media stay outside source control; see [SECURITY.md](../SECURITY.md).
+
+This design prioritizes preserving review state and refusing uncertain actions over constant availability. Sleep, upstream schema changes, ambiguous connection evidence, authentication or storage faults can block processing. State and retained packet files grow with usage; retention/compaction, multi-consumer delivery and exhaustive history reconciliation are not provided. The [runbook](RUNBOOK.md) describes recovery without erasing evidence.

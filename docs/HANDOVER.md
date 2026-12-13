@@ -1,5 +1,7 @@
 # Monitoring agent handover template
 
+For an existing deployment, begin with the [operator handoff](../handoffs/HANDOFF-shafqatevo.md).
+
 Copy the following prompt into the new agent's trusted conversation. Supply actual local paths and operational ownership in a **separate private deployment appendix**, never in a repository commit.
 
 ---
