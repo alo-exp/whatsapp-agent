@@ -86,7 +86,7 @@ def _arguments(args, sending):
 def _valid_receipt(result, approval_id, *, approval_sha=None):
     allowed = {"status", "code", "message_id", "approval_id", "approval_sha256", "terminal_warning"}
     if (not isinstance(result, dict) or set(result) - allowed
-            or result.get("status") not in {"not_uploaded", "accepted", "uncertain"}
+            or result.get("status") not in {"not_uploaded", "not_admitted", "accepted", "uncertain"}
             or result.get("approval_id") != approval_id
             or not isinstance(result.get("approval_sha256"), str)
             or not re.fullmatch(r"[a-f0-9]{64}", result["approval_sha256"])
@@ -100,8 +100,13 @@ def _valid_receipt(result, approval_id, *, approval_sha=None):
         out["message_id"] = msgid
         out["meaning"] = "WhatsApp server accepted; recipient delivery/read not verified."
     if result.get("code") in {"duplicate", "group_not_verified", "session_unverified", "local_guard",
-                               "transport_uncertain", "local_history_warning", "approval_invalid", "approval_scope_or_payload", "authority_revoked"}:
+                               "transport_uncertain", "local_history_warning", "approval_invalid", "approval_scope_or_payload", "authority_revoked", "journal_unverified"}:
         out["code"] = result["code"]
+    if result["status"] == "not_admitted":
+        if result.get("code") not in {"authority_revoked", "journal_unverified"}:
+            return {"status": "uncertain", "code": "receipt_unverified"}
+        out["meaning"] = ("This invocation did not reach submission; durable approval consumption was not confirmed. "
+                          "Check status and resolve the guard. Do not retry; obtain fresh owner approval.")
     if result.get("code") == "duplicate":
         out["meaning"] = "This attempt did not send. Check the original approval status; do not retry."
     if result.get("terminal_warning") is True:

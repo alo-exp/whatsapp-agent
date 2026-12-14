@@ -4,6 +4,10 @@ Local, fixed-allowlist WhatsApp monitoring using an existing [wacli](https://git
 
 This is a source checkout with Python standard-library monitoring scripts, not a hosted service. The monitoring scripts send no WhatsApp messages, create no analysis schedule, and do not install or link wacli. A separate opt-in Go library supports explicitly authorized preview-required group sends using an existing connected client; it is not invoked by monitoring. The receiver deliberately synchronizes more broadly than the analysis allowlist; the allowlist restricts collector queries, not what WhatsApp delivers to the linked device.
 
+## Wand plugins
+
+The published marketplace v0.2.0 supports local read-only search and catch-up. Claude Code remains read-only even from this checkout. Current source has an [experimental Codex-only group text option](tools/wacli-group-text/README.md), off by default, requiring the dedicated guarded receiver and an independent, per-message owner signature. The group text path is covered by synthetic tests; this is not a claim of live qualification or marketplace availability. No autonomous sending is provided.
+
 ## Start here
 
 - [User help](help/README.md): check an existing deployment and understand review results.
@@ -29,7 +33,7 @@ python3 fixed-monitor.py --help
 python3 receiver_supervisor.py --help
 ```
 
-The repository is private by default; access requires authorization. Tests use temporary synthetic stores and fake or disposable helper processes. They must not read a real account, dump inherited environments, or contact WhatsApp.
+The repository is public; real account data and deployment configuration stay private. Tests use temporary synthetic stores and fake or disposable helper processes. They must not read a real account, dump inherited environments, or contact WhatsApp.
 
 ## Configure an existing deployment
 

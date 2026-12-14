@@ -45,10 +45,10 @@ index d655d4c..2c2ce82 100644
  	cmd.Flags().StringVar(&sendSpacingFlag, "send-spacing", "", "pace delegated sends in follow mode by a fixed duration or random min-max range (e.g. 2s or 500ms-5s; default: disabled)")
 diff --git a/cmd/wacli/wand_group_text.go b/cmd/wacli/wand_group_text.go
 new file mode 100644
-index 0000000..fcafde0
+index 0000000..b03ec82
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text.go
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,384 @@
 +package main
 +
 +import (
@@ -209,10 +209,16 @@ index 0000000..fcafde0
 +		return wandTextResult{Status: state, Code: code, ApprovalID: a.ApprovalID, ApprovalSHA: proofHash}
 +	}
 +	if !cfg.authority.current(true) {
-+		return result("not_uploaded", "authority_revoked")
++		return result("not_admitted", "authority_revoked")
 +	}
-+	if !wandGate(cfg) || parent.Err() != nil {
-+		return result("not_uploaded", "local_guard")
++	if !wandCurrentJournal(cfg) {
++		return result("not_admitted", "journal_unverified")
++	}
++	// Capture a denial before the durable write: opening the gate while
++	// fsync runs cannot make this already refused invocation eligible.
++	denied := parent.Err() != nil || !wandGate(cfg)
++	if !cfg.authority.current(true) {
++		return result("not_admitted", "authority_revoked")
 +	}
 +	// Spend each verified approval before entering preflight. A new, independently
 +	// signed approval is required even if this invocation never reaches submit.
@@ -221,7 +227,7 @@ index 0000000..fcafde0
 +	reservation := map[string]string{"status": "reserved", "approval_sha256": proofHash}
 +	if err := wandNewRecord(cfg, stem+".intent", reservation); err != nil {
 +		if !errors.Is(err, os.ErrExist) {
-+			return result("not_uploaded", "local_guard")
++			return result("not_admitted", "journal_unverified")
 +		}
 +		data, _, readErr := wandJournalRead(cfg, filepath.Base(stem)+".terminal", 4096)
 +		var previous wandTextResult
@@ -237,6 +243,9 @@ index 0000000..fcafde0
 +			out.TerminalWarning = true
 +		}
 +		return out
++	}
++	if denied || parent.Err() != nil || !wandGate(cfg) {
++		return finish(result("not_uploaded", "local_guard"))
 +	}
 +	ctx, cancel := context.WithDeadline(parent, time.Unix(a.ExpiresAt, 0))
 +	defer cancel()
@@ -690,10 +699,10 @@ index 0000000..7176e39
 +func timeNowApproval() int64 { return time.Now().Add(time.Minute).Unix() }
 diff --git a/cmd/wacli/wand_group_text_test.go b/cmd/wacli/wand_group_text_test.go
 new file mode 100644
-index 0000000..dd35a20
+index 0000000..f48e869
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text_test.go
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,240 @@
 +package main
 +
 +import (
@@ -761,7 +770,7 @@ index 0000000..dd35a20
 +	authority, _ := wandWriteAuthorityFixture(t, dir)
 +	const group = "123456789001@g.us"
 +	body := "Synthetic release link\nhttps://example.org/synthetic"
-+	cfg := wandReceiverPolicy{dir: dir, journal: fd, store: "/synthetic", account: "15550000001@s.whatsapp.net",
++	cfg := wandReceiverPolicy{dir: dir, journal: fd, store: dir, account: "15550000001@s.whatsapp.net",
 +		publicKey: pub, groups: map[string]string{"Synthetic Group": group}, scopeSHA: authority.scopeSHA(), authority: authority}
 +	a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ConsentMode: "full_preview", ApprovalID: strings.Repeat("b", 32),
 +		Store: cfg.store, Account: cfg.account, GroupJID: group, GroupName: "Synthetic Group", ScopeSHA: cfg.scopeSHA, AuthoritySHA: authority.epoch,
@@ -773,6 +782,41 @@ index 0000000..dd35a20
 +		}
 +		return wandTextRequest{Approval: bytes, Signature: ed25519.Sign(priv, bytes), Text: body}
 +	}
++	paused := a
++	paused.ApprovalID = strings.Repeat("d", 32)
++	marker := filepath.Join(dir, "PAUSED-FOR-RESTART")
++	if err := os.WriteFile(marker, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	var pauseDispatch atomic.Int32
++	cfg.sendGroup = func(context.Context, wandTextApproval, string, func() error) wandTextResult {
++		pauseDispatch.Add(1)
++		return wandTextResult{Status: "not_uploaded", Code: "group_not_verified"}
++	}
++	before := wandExecuteGroupText(context.Background(), cfg, req(paused))
++	if before.Status != "not_uploaded" || before.Code != "local_guard" {
++		t.Fatalf("paused: %+v", before)
++	}
++	if err := os.Remove(marker); err != nil {
++		t.Fatal(err)
++	}
++	after := wandExecuteGroupText(context.Background(), cfg, req(paused))
++	if after != before || pauseDispatch.Load() != 0 {
++		t.Fatalf("paused approval revived: %+v", after)
++	}
++
++	unadmitted := a
++	unadmitted.ApprovalID = strings.Repeat("e", 32)
++	untrusted := cfg
++	untrusted.journal = nil
++	if out := wandExecuteGroupText(context.Background(), untrusted, req(unadmitted)); out.Status != "not_admitted" || out.Code != "journal_unverified" ||
++		pauseDispatch.Load() != 0 {
++		t.Fatalf("journal failure should not report admission or dispatch: %+v", out)
++	}
++	if _, err := os.Stat(filepath.Join(dir, "wand-group-approval-"+unadmitted.ApprovalID+".intent")); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("untrusted journal created admission state: %v", err)
++	}
++
 +	// A valid approval spent during fresh metadata checks must not consume
 +	// the payload: only a separately signed new approval may proceed.
 +	stale := a
@@ -1068,10 +1112,10 @@ index 0000000..fcde379
 +}
 diff --git a/cmd/wacli/wand_guarded_authority_test.go b/cmd/wacli/wand_guarded_authority_test.go
 new file mode 100644
-index 0000000..956455a
+index 0000000..3051eb1
 --- /dev/null
 +++ b/cmd/wacli/wand_guarded_authority_test.go
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,307 @@
 +package main
 +
 +import (
@@ -1269,7 +1313,11 @@ index 0000000..956455a
 +			if change != "during preparation" {
 +				reqResult = wandRawGroupIPCFit(t, dir, req)
 +			}
-+			if reqResult.Status != "not_uploaded" || sends.Load() != 0 {
++			want := "not_admitted"
++			if change == "during preparation" {
++				want = "not_uploaded"
++			}
++			if reqResult.Status != want || sends.Load() != 0 {
 +				t.Fatalf("revoked direct IPC dispatched: %+v, sends=%d", reqResult, sends.Load())
 +			}
 +			if change == "restored bytes" {

@@ -169,7 +169,12 @@ reserves the stable group/text bytes at the durable submit boundary, before
 one SDK invocation. A deterministic pre-submit refusal such as changed
 membership does not consume the text; if the owner still wants to send
 it, independently verify current membership and obtain a fresh signed
-approval. The original approval remains spent. Once the submit boundary is
+approval. The original approval remains spent. A transient pause or halt
+also spends a verified approval when the current authority and journal
+allow admission. If they do not allow durable admission, Wand returns
+`not_admitted` rather than claiming the approval was spent. Resolve the
+guard and get a fresh owner approval; never automatically retry the old
+approval. Once the submit boundary is
 crossed, no approval can resend identical group/text bytes, even if the
 transport later becomes uncertain. Existing payload markers are retained. The receiver
 writes a separate owner-only local terminal receipt and an approval hash
