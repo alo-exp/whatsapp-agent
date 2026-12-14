@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import os
 import subprocess
 import sys
@@ -89,7 +90,7 @@ class ArchiveTest(unittest.TestCase):
 
     def test_resolve_is_metadata_only_and_job_scope_is_separate(self):
         import sqlite3
-        with sqlite3.connect(self.fx.db) as db:
+        with closing(sqlite3.connect(self.fx.db)) as db, db:
             db.execute("CREATE TABLE chats(jid TEXT, kind TEXT, name TEXT)")
             db.executemany("INSERT INTO chats VALUES (?,?,?)", [
                 (OUT, "group", "Exact approved by operator"),
@@ -124,7 +125,7 @@ class ArchiveTest(unittest.TestCase):
 
     def test_resolve_rejects_ambiguous_groups_and_mismatched_confirmation(self):
         import sqlite3
-        with sqlite3.connect(self.fx.db) as db:
+        with closing(sqlite3.connect(self.fx.db)) as db, db:
             db.execute("CREATE TABLE chats(jid TEXT, kind TEXT, name TEXT)")
             db.executemany("INSERT INTO chats VALUES (?,?,?)", [
                 (OUT, "group", "Exact"), (GROUP, "group", "EXACT"),
@@ -136,7 +137,7 @@ class ArchiveTest(unittest.TestCase):
 
     def test_archive_includes_quote_id_from_schema(self):
         import sqlite3
-        with sqlite3.connect(self.fx.db) as db:
+        with closing(sqlite3.connect(self.fx.db)) as db, db:
             db.execute("ALTER TABLE messages ADD COLUMN quoted_msg_id TEXT")
             db.execute("UPDATE messages SET quoted_msg_id='SYNTHETIC-ID' WHERE rowid=1")
         start = self.fx.now - 4000000
