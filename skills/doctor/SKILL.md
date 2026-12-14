@@ -1,6 +1,6 @@
 ---
 name: doctor
-description: Diagnose the local WhatsApp Read setup when the user explicitly asks for WhatsApp doctor. Safe fixes require an explicit user request.
+description: Diagnose the local Wand WhatsApp setup when the user explicitly asks for WhatsApp doctor. Safe fixes require an explicit user request.
 disable-model-invocation: true
 ---
 

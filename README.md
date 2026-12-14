@@ -97,6 +97,6 @@ The original WhatsApp Agent and plugin code is available under the [MIT License]
 
 ## Read-only MCP plugin for Codex and Claude Code
 
-This repository packages `whatsapp-read` as a native, opt-in plugin for both hosts. Its `search` and `catch_up` tools read bounded excerpts from the receiver's local store using the pinned allowlist. Continue a page within the same plugin session. The collector keeps its own checkpoint, and the existing agent handles pairing, scheduled alerts, and authorized sending.
+This repository packages Wand (`wand-whatsapp-agent`) as a native, opt-in plugin for both hosts. Its `search` and `catch_up` tools read bounded excerpts from the receiver's local store using the pinned allowlist. Continue a page within the same plugin session. The collector keeps its own checkpoint, and the existing agent handles pairing, scheduled alerts, and authorized sending.
 
 Set `WHATSAPP_AGENT_CONFIG` to the absolute path of your private config outside the checkout when launching the host. Follow the [setup and removal guide](help/PLUGINS.md).
