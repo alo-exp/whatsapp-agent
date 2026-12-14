@@ -18,7 +18,7 @@ codex plugin add wand-whatsapp-agent@alo-labs-codex
 
 The plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, send messages, or reply autonomously. Keep every real account file outside the checkout.
 
-**Switching from WhatsApp Read v0.1.0?** The old `whatsapp-read` listing stays available but does not auto-upgrade to Wand. Uninstall or disable the old plugin before enabling Wand to avoid duplicate tool registrations. Reuse your existing private configuration; you do not need to pair again.
+**Switching from WhatsApp Read v0.1.0?** The old `whatsapp-read` listing was removed and existing installs do not auto-upgrade to Wand. Uninstall or disable the old plugin before enabling Wand to avoid duplicate tool registrations. Reuse your existing private configuration; you do not need to pair again.
 
 ## Before you start
 
