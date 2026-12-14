@@ -1,0 +1,1167 @@
+diff --git a/cmd/wacli/root.go b/cmd/wacli/root.go
+index 2e9067e..90ad37b 100644
+--- a/cmd/wacli/root.go
++++ b/cmd/wacli/root.go
+@@ -99,6 +99,7 @@ func execute(args []string) error {
+ 	rootCmd.AddCommand(newStoreCmd(&flags))
+ 	rootCmd.AddCommand(newStrictCSVIdentityCmd(&flags))
+ 	rootCmd.AddCommand(newStrictCSVPreflightCmd(&flags))
++	rootCmd.AddCommand(newWandReceiverCSVClient(&flags))
+ 
+ 	rootCmd.SetArgs(args)
+ 	if err := rootCmd.Execute(); err != nil {
+diff --git a/cmd/wacli/send_file.go b/cmd/wacli/send_file.go
+index b98b4bc..df966e3 100644
+--- a/cmd/wacli/send_file.go
++++ b/cmd/wacli/send_file.go
+@@ -50,6 +50,8 @@ type sendFileOptions struct {
+ 	replyToSender string
+ 	ptt           bool
+ 	exactRoute    types.JID
++	beforeSubmit  func() error
++	beforeUpload  func() error
+ }
+ 
+ type voiceNoteMetadata struct {
+@@ -83,6 +85,14 @@ func sendFile(ctx context.Context, a interface {
+ 		return sendFileOutcome{}, err
+ 	}
+ 
++	return sendFileData(ctx, a, to, filePath, data, opts)
++}
++
++func sendFileData(ctx context.Context, a interface {
++	WA() app.WAClient
++	DB() *store.DB
++}, to types.JID, filePath string, data []byte, opts sendFileOptions) (sendFileOutcome, error) {
++
+ 	name := strings.TrimSpace(opts.filename)
+ 	if name == "" {
+ 		name = filepath.Base(filePath)
+@@ -105,6 +115,11 @@ func sendFile(ctx context.Context, a interface {
+ 		return sendFileOutcome{}, fmt.Errorf("quoted file replies are not supported for channels")
+ 	}
+ 
++	if opts.beforeUpload != nil {
++		if err := opts.beforeUpload(); err != nil {
++			return sendFileOutcome{}, err
++		}
++	}
+ 	var up whatsmeow.UploadResponse
+ 	if isNewsletter {
+ 		up, err = a.WA().UploadNewsletter(ctx, data, uploadType)
+@@ -165,6 +180,11 @@ func sendFile(ctx context.Context, a interface {
+ 	}
+ 	attachSendFileReplyContext(msg, replyContext)
+ 
++	if opts.beforeSubmit != nil {
++		if err := opts.beforeSubmit(); err != nil {
++			return sendFileOutcome{}, err
++		}
++	}
+ 	var id types.MessageID
+ 	if isNewsletter {
+ 		id, err = a.WA().SendProtoMessageWithExtra(ctx, to, msg, up.Handle)
+diff --git a/cmd/wacli/sync.go b/cmd/wacli/sync.go
+index 52b0a38..ca37317 100644
+--- a/cmd/wacli/sync.go
++++ b/cmd/wacli/sync.go
+@@ -27,6 +27,7 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 	var webhookAllowPrivate bool
+ 	var webhookEventsFlag string
+ 	var sendSpacingFlag string
++	var wandCSVPolicyPath string
+ 	var storage syncStorageLimitFlags
+ 
+ 	cmd := &cobra.Command{
+@@ -87,6 +88,17 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 				mode = appPkg.SyncModeOnce
+ 			}
+ 
++			if wandCSVPolicyPath != "" && (mode != appPkg.SyncModeFollow || flags.storeDir == "" || flags.account != "") {
++				return fmt.Errorf("guarded CSV requires follow mode and an explicit single paired store")
++			}
++			var guardedPolicy wandReceiverPolicy
++			if wandCSVPolicyPath != "" {
++				guardedPolicy, err = loadWandReceiverPolicy(wandCSVPolicyPath, a.StoreDir(), sendSpacing)
++				if err != nil {
++					return err
++				}
++			}
++
+ 			var stopSendDelegate func()
+ 			defer func() {
+ 				if stopSendDelegate != nil {
+@@ -96,7 +108,13 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 			var afterConnect func(context.Context) error
+ 			if mode == appPkg.SyncModeFollow {
+ 				afterConnect = func(ctx context.Context) error {
+-					stop, err := startSendDelegateServer(ctx, a, sendSpacing)
++					var stop func()
++					var err error
++					if wandCSVPolicyPath != "" {
++						stop, err = serveWandReceiverCSV(ctx, a, guardedPolicy)
++					} else {
++						stop, err = startSendDelegateServer(ctx, a, sendSpacing)
++					}
+ 					if err != nil {
+ 						return err
+ 					}
+@@ -146,6 +164,7 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 	cmd.Flags().DurationVar(&maxReconnect, "max-reconnect", 5*time.Minute, "give up reconnecting after this duration (0 = unlimited)")
+ 	cmd.Flags().DurationVar(&staleThreshold, "stale-threshold", 0, "force reconnect when keepalive failures last this long in follow mode (1s-<2m20s, 0 = disabled)")
+ 	cmd.Flags().StringVar(&presenceModeFlag, "presence-mode", string(appPkg.SyncPresenceModeNormal), "global sync presence behavior: normal or quiet")
++	cmd.Flags().StringVar(&wandCSVPolicyPath, "wand-guarded-csv-policy", "", "opt in to signed scoped CSV receiver; disables generic send delegation for this receiver invocation")
+ 	cmd.Flags().StringVar(&sendSpacingFlag, "send-spacing", "", "pace delegated sends in follow mode by a fixed duration or random min-max range (e.g. 2s or 500ms-5s; default: disabled)")
+ 	cmd.Flags().BoolVar(&downloadMedia, "download-media", false, "download media in the background during sync")
+ 	cmd.Flags().BoolVar(&refreshContacts, "refresh-contacts", false, "refresh contacts from session store into local DB")
+diff --git a/cmd/wacli/wand_receiver_csv.go b/cmd/wacli/wand_receiver_csv.go
+new file mode 100644
+index 0000000..9e8baf3
+--- /dev/null
++++ b/cmd/wacli/wand_receiver_csv.go
+@@ -0,0 +1,566 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"crypto/ed25519"
++	"crypto/sha256"
++	"encoding/csv"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"syscall"
++	"time"
++	"unicode"
++	"unicode/utf8"
++
++	appPkg "github.com/openclaw/wacli/internal/app"
++	"github.com/openclaw/wacli/internal/out"
++	"github.com/spf13/cobra"
++	"go.mau.fi/whatsmeow/types/events"
++	"golang.org/x/sys/unix"
++)
++
++const wandCSVSocket = ".wand-csv.sock"
++const wandCSVMax = 1024 * 1024
++const wandCSVDeadline = 45 * time.Second
++const wandCSVWireMax = 2*wandCSVMax + 12288
++
++var wandFilename = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,70}\.csv$`)
++var wandMessageID = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
++
++type wandCSVConsent struct {
++	Version    int             `json:"version"`
++	Operation  string          `json:"operation"`
++	Store      string          `json:"store"`
++	Account    string          `json:"account"`
++	To         string          `json:"to"`
++	LID        string          `json:"lid"`
++	Filename   string          `json:"filename"`
++	PayloadSHA string          `json:"payload_sha256"`
++	CaptionSHA string          `json:"caption_sha256"`
++	ExpiresAt  int64           `json:"expires_at"`
++	Recovery   json.RawMessage `json:"recovery,omitempty"`
++}
++
++type wandCSVRequest struct {
++	Approval      []byte `json:"approval"`
++	Signature     []byte `json:"signature"`
++	Payload       []byte `json:"payload"`
++	Caption       string `json:"caption"`
++	PriorApproval []byte `json:"prior_approval,omitempty"`
++}
++
++type wandCSVResult struct {
++	Status          string `json:"status"`
++	Code            string `json:"code,omitempty"`
++	ID              string `json:"message_id,omitempty"`
++	ApprovalSHA     string `json:"approval_sha256,omitempty"`
++	TerminalWarning bool   `json:"terminal_warning,omitempty"`
++}
++
++type wandReceiverPolicy struct {
++	dir, store, account, to string
++	publicKey               ed25519.PublicKey
++	spacing                 sendSpacing
++}
++
++type wandCSVExecutor func(context.Context, wandCSVConsent, wandCSVRequest, func() error) wandCSVResult
++
++func wandDigest(b []byte) string {
++	h := sha256.Sum256(b)
++	return hex.EncodeToString(h[:])
++}
++
++func wandIntent(pn string, data []byte) string {
++	return wandDigest(append([]byte("wand-private-csv-intent-v1\x00"+pn+"\x00"), data...))
++}
++
++func wandOwn(info os.FileInfo) bool {
++	s, ok := info.Sys().(*syscall.Stat_t)
++	return ok && int(s.Uid) == os.Getuid()
++}
++
++func wandPrivateDir(dir string) error {
++	info, err := os.Lstat(dir)
++	if err != nil || !filepath.IsAbs(dir) || !info.IsDir() || !wandOwn(info) || info.Mode().Perm()&0077 != 0 {
++		return errors.New("guarded CSV requires a private owner-only directory")
++	}
++	canonical, err := filepath.EvalSymlinks(dir)
++	if err != nil || canonical != dir {
++		return errors.New("guarded CSV requires a canonical private directory")
++	}
++	return nil
++}
++
++func wandReadFile(path string, limit int) ([]byte, error) {
++	if !filepath.IsAbs(path) {
++		return nil, errors.New("guarded CSV requires absolute file paths")
++	}
++	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
++	if err != nil {
++		return nil, errors.New("guarded CSV file unavailable")
++	}
++	f := os.NewFile(uintptr(fd), "guarded-csv-private-input")
++	defer f.Close()
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() || !wandOwn(info) || info.Mode().Perm()&0077 != 0 ||
++		info.Sys().(*syscall.Stat_t).Nlink != 1 || info.Size() > int64(limit) {
++		return nil, errors.New("unsafe guarded CSV file")
++	}
++	data, err := io.ReadAll(io.LimitReader(f, int64(limit+1)))
++	if err != nil || len(data) > limit {
++		return nil, errors.New("guarded CSV input unreadable or too large")
++	}
++	return data, nil
++}
++
++func wandDecodeFlat(raw []byte, dest any) error {
++	if !utf8.Valid(raw) {
++		return errors.New("guarded CSV JSON must be UTF-8")
++	}
++	// A second JSON interpretation cannot change the meaning of signed bytes.
++	probe := json.NewDecoder(bytes.NewReader(raw))
++	start, err := probe.Token()
++	if err != nil || start != json.Delim('{') {
++		return errors.New("invalid guarded CSV JSON")
++	}
++	keys := make(map[string]bool)
++	for probe.More() {
++		key, err := probe.Token()
++		name, ok := key.(string)
++		if err != nil || !ok || name != strings.ToLower(name) || keys[name] {
++			return errors.New("ambiguous guarded CSV JSON")
++		}
++		keys[name] = true
++		var value json.RawMessage
++		if err := probe.Decode(&value); err != nil {
++			return err
++		}
++	}
++	if _, err := probe.Token(); err != nil {
++		return err
++	}
++	if _, err := probe.Token(); err != io.EOF {
++		return errors.New("trailing guarded CSV JSON")
++	}
++	strict := json.NewDecoder(bytes.NewReader(raw))
++	strict.DisallowUnknownFields()
++	return strict.Decode(dest)
++}
++
++func wandCSVSafe(data []byte) bool {
++	if len(data) == 0 || len(data) > wandCSVMax || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
++		return false
++	}
++	r := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})))
++	rows := 0
++	for {
++		row, err := r.Read()
++		if err == io.EOF {
++			return rows >= 2
++		}
++		if err != nil || rows >= 10001 || len(row) == 0 || len(row) > 64 {
++			return false
++		}
++		rows++
++		for _, field := range row {
++			if len(field) > 8192 {
++				return false
++			}
++			for _, char := range field {
++				if unicode.IsSpace(char) || unicode.IsControl(char) || unicode.Is(unicode.Cf, char) {
++					continue
++				}
++				if strings.ContainsRune("=+-@", char) {
++					return false
++				}
++				break
++			}
++		}
++	}
++}
++
++func wandValidateConsent(cfg wandReceiverPolicy, req wandCSVRequest, now time.Time) (wandCSVConsent, error) {
++	var a wandCSVConsent
++	if len(req.Approval) > 4096 || len(cfg.publicKey) != ed25519.PublicKeySize ||
++		len(req.Signature) != ed25519.SignatureSize || !ed25519.Verify(cfg.publicKey, req.Approval, req.Signature) ||
++		wandDecodeFlat(req.Approval, &a) != nil {
++		return a, errors.New("approval_invalid")
++	}
++	due := time.Unix(a.ExpiresAt, 0)
++	if a.Version != 1 || a.Operation != "wand-receiver-csv" || a.Store != cfg.store || a.Account != cfg.account ||
++		a.To != cfg.to || a.To == a.Account || !strictPN.MatchString(a.To) || !strictLID.MatchString(a.LID) ||
++		!due.After(now) || due.After(now.Add(20*time.Minute)) || !wandFilename.MatchString(a.Filename) ||
++		a.PayloadSHA != wandDigest(req.Payload) || a.CaptionSHA != wandDigest([]byte(req.Caption)) ||
++		len(req.Caption) > 1000 || !utf8.ValidString(req.Caption) || strings.TrimSpace(req.Caption) == "" ||
++		strings.ContainsRune(req.Caption, 0) || !wandCSVSafe(req.Payload) {
++		return a, errors.New("approval_scope_or_payload")
++	}
++	return a, nil
++}
++
++func wandNewRecord(path string, value any) error {
++	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	if err = json.NewEncoder(f).Encode(value); err != nil {
++		return err
++	}
++	if err = f.Sync(); err != nil {
++		return err
++	}
++	dir, err := os.Open(filepath.Dir(path))
++	if err != nil {
++		return err
++	}
++	defer dir.Close()
++	return dir.Sync()
++}
++
++func wandGate(cfg wandReceiverPolicy) bool {
++	for _, marker := range []string{"PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json"} {
++		if _, err := os.Lstat(filepath.Join(cfg.store, marker)); !errors.Is(err, os.ErrNotExist) {
++			return false
++		}
++	}
++	return true
++}
++
++func wandExecute(ctx context.Context, cfg wandReceiverPolicy, req wandCSVRequest, execute wandCSVExecutor) wandCSVResult {
++	a, err := wandValidateConsent(cfg, req, time.Now())
++	if err != nil {
++		return wandCSVResult{Status: "not_uploaded", Code: err.Error()}
++	}
++	if !wandGate(cfg) {
++		return wandCSVResult{Status: "not_uploaded", Code: "receiver_guard"}
++	}
++	expires := time.Unix(a.ExpiresAt, 0)
++	ctx, cancel := context.WithDeadline(ctx, expires)
++	defer cancel()
++	stem := filepath.Join(cfg.dir, "wand-csv-"+wandIntent(a.To, req.Payload))
++	reservation := map[string]string{"status": "reserved", "channel": "guarded-receiver", "approval_sha256": wandDigest(req.Approval)}
++	if len(a.Recovery) > 0 || len(req.PriorApproval) > 0 {
++		if _, err := os.Lstat(stem + ".retry.intent"); !errors.Is(err, os.ErrNotExist) {
++			return wandCSVResult{Status: "not_uploaded", Code: "intent_exists"}
++		}
++		proof, err := wandLegacyRecovery(cfg, a, req, stem)
++		if err != nil {
++			return wandCSVResult{Status: "not_uploaded", Code: "legacy_evidence_unverified"}
++		}
++		for k, v := range proof {
++			reservation[k] = v
++		}
++		stem += ".retry"
++	}
++	if err := wandNewRecord(stem+".intent", reservation); err != nil {
++		code := "journal_failed"
++		if errors.Is(err, os.ErrExist) {
++			code = "intent_exists"
++		}
++		return wandCSVResult{Status: "not_uploaded", Code: code}
++	}
++	started := false
++	result := execute(ctx, a, req, func() error {
++		if started || ctx.Err() != nil || !time.Now().Before(expires) || !wandGate(cfg) {
++			return errors.New("guarded upload not permitted")
++		}
++		if err := wandNewRecord(stem+".upload-start", map[string]string{"status": "upload_may_have_started"}); err != nil {
++			return err
++		}
++		started = true
++		return nil
++	})
++	switch {
++	case started && result.Status == "accepted" && wandMessageID.MatchString(result.ID):
++	case !started && result.Status == "not_uploaded":
++	default:
++		result = wandCSVResult{Status: "uncertain", Code: "transport_or_receipt"}
++	}
++	result.ApprovalSHA = wandDigest(req.Approval)
++	terminal := map[string]string{"status": result.Status, "code": result.Code, "approval_sha256": result.ApprovalSHA}
++	if result.Status == "accepted" {
++		terminal["message_id"] = result.ID
++	}
++	if err := wandNewRecord(stem+".terminal", terminal); err != nil {
++		result.TerminalWarning = true
++	}
++	return result
++}
++
++func startWandCSVReceiver(parent context.Context, cfg wandReceiverPolicy, execute wandCSVExecutor) (func(), error) {
++	if len(cfg.publicKey) != ed25519.PublicKeySize || !strictPN.MatchString(cfg.account) || !strictPN.MatchString(cfg.to) ||
++		cfg.account == cfg.to || !filepath.IsAbs(cfg.store) || wandPrivateDir(cfg.dir) != nil {
++		return nil, errors.New("invalid guarded receiver policy")
++	}
++	path := filepath.Join(cfg.dir, wandCSVSocket)
++	// Never remove or replace an existing socket automatically. Stale ownership
++	// needs explicit operator reconciliation, not a potentially competing bind.
++	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
++	if err != nil {
++		return nil, errors.New("guarded CSV socket unavailable")
++	}
++	ln.SetUnlinkOnClose(true)
++	if err = os.Chmod(path, 0600); err != nil {
++		ln.Close()
++		return nil, errors.New("cannot protect guarded CSV socket")
++	}
++	ctx, cancel := context.WithCancel(parent)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
++		defer stop()
++		for {
++			conn, err := ln.AcceptUnix()
++			if err != nil {
++				return
++			}
++			// Process one client, with a fixed deadline and no background queue.
++			// The expiry is rechecked after any wait and before durable upload reservation.
++			wandHandleReceiver(ctx, conn, cfg, execute)
++		}
++	}()
++	return func() { cancel(); <-done }, nil
++}
++
++func wandHandleReceiver(parent context.Context, conn *net.UnixConn, cfg wandReceiverPolicy, execute wandCSVExecutor) {
++	defer conn.Close()
++	ctx, cancel := context.WithTimeout(parent, wandCSVDeadline)
++	defer cancel()
++	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
++	defer stop()
++	if deadline, ok := ctx.Deadline(); ok {
++		_ = conn.SetDeadline(deadline)
++	}
++	raw, err := io.ReadAll(io.LimitReader(conn, wandCSVWireMax+1))
++	result := wandCSVResult{Status: "not_uploaded", Code: "invalid_request"}
++	if err == nil && len(raw) <= wandCSVWireMax && ctx.Err() == nil {
++		var req wandCSVRequest
++		if wandDecodeFlat(raw, &req) == nil {
++			result = wandExecute(ctx, cfg, req, execute)
++		}
++	}
++	_ = json.NewEncoder(conn).Encode(result)
++}
++
++func requestWandCSV(ctx context.Context, dir string, req wandCSVRequest) (wandCSVResult, error) {
++	var result wandCSVResult
++	if wandPrivateDir(dir) != nil {
++		return result, errors.New("unsafe guarded CSV socket directory")
++	}
++	path := filepath.Join(dir, wandCSVSocket)
++	info, err := os.Lstat(path)
++	if err != nil || info.Mode()&os.ModeSocket == 0 || !wandOwn(info) || info.Mode().Perm() != 0600 {
++		return result, errors.New("guarded CSV socket unavailable")
++	}
++	ctx, cancel := context.WithTimeout(ctx, wandCSVDeadline+2*time.Second)
++	defer cancel()
++	d := net.Dialer{}
++	conn, err := d.DialContext(ctx, "unix", path)
++	if err != nil {
++		return result, errors.New("guarded receiver unavailable")
++	}
++	defer conn.Close()
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	if err = json.NewEncoder(conn).Encode(req); err == nil {
++		err = conn.(*net.UnixConn).CloseWrite()
++	}
++	if err == nil {
++		raw, readErr := io.ReadAll(io.LimitReader(conn, 4097))
++		if readErr == nil && len(raw) <= 4096 {
++			err = wandDecodeFlat(raw, &result)
++		} else {
++			err = errors.New("unknown receipt")
++		}
++	}
++	if err != nil || (result.Status != "accepted" && result.Status != "not_uploaded" && result.Status != "uncertain") ||
++		(result.Status == "accepted" && (!wandMessageID.MatchString(result.ID) || result.ApprovalSHA != wandDigest(req.Approval))) {
++		return wandCSVResult{Status: "uncertain", Code: "local_receipt_unverified"}, nil
++	}
++	return result, nil
++}
++
++func loadWandReceiverPolicy(path, store string, spacing sendSpacing) (wandReceiverPolicy, error) {
++	var doc struct {
++		PublicKey string `json:"operator_public_key"`
++		Directory string `json:"journal_directory"`
++		Account   string `json:"account"`
++		To        string `json:"to"`
++	}
++	var cfg wandReceiverPolicy
++	if os.Getenv("WACLI_MEDIA_ROOTS") != "" {
++		return cfg, errors.New("guarded in-memory intake cannot prove the configured media-root policy")
++	}
++	raw, err := wandReadFile(path, 4096)
++	if err != nil || wandDecodeFlat(raw, &doc) != nil {
++		return cfg, errors.New("invalid guarded receiver policy file")
++	}
++	key, err := hex.DecodeString(doc.PublicKey)
++	canonical, storeErr := filepath.EvalSymlinks(store)
++	if err != nil || len(key) != ed25519.PublicKeySize || storeErr != nil || wandPrivateDir(canonical) != nil {
++		return cfg, errors.New("invalid guarded receiver policy key or store")
++	}
++	rel, err := filepath.Rel(canonical, doc.Directory)
++	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || wandPrivateDir(doc.Directory) != nil {
++		return cfg, errors.New("guarded journal must be private and inside the paired store")
++	}
++	return wandReceiverPolicy{dir: doc.Directory, store: canonical, account: doc.Account,
++		to: doc.To, publicKey: ed25519.PublicKey(key), spacing: spacing}, nil
++}
++
++func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPolicy) (func(), error) {
++	if a.WA().LinkedJID() != cfg.account {
++		return nil, errors.New("guarded receiver account differs from configured approval scope")
++	}
++	pacer := newSendPacer(cfg.spacing)
++	return startWandCSVReceiver(ctx, cfg, func(ctx context.Context, approval wandCSVConsent, req wandCSVRequest, begin func() error) wandCSVResult {
++		ctx, cancel := context.WithCancel(ctx)
++		defer cancel()
++		wa := a.WA()
++		guard, ok := wa.(interface{ GuardedLoggedIn() bool })
++		if !ok {
++			return wandCSVResult{Status: "not_uploaded", Code: "session_not_confirmed"}
++		}
++		handler := wa.AddEventHandler(func(evt any) {
++			switch evt.(type) {
++			case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure,
++				*events.ClientOutdated, *events.TemporaryBan, *events.StreamError, *events.CATRefreshError, *events.ManualLoginReconnect:
++				cancel()
++			}
++		})
++		defer wa.RemoveEventHandler(handler)
++		fail := func(code string) wandCSVResult { return wandCSVResult{Status: "not_uploaded", Code: code} }
++		if !guard.GuardedLoggedIn() || wa.LinkedJID() != approval.Account || wa.LinkedLID() == approval.LID {
++			return fail("session_not_confirmed")
++		}
++		to, err := exactCSVJID(approval.To, strictPN)
++		if err != nil {
++			return fail("identity_unverified")
++		}
++		lid, err := exactCSVJID(approval.LID, strictLID)
++		if err != nil {
++			return fail("identity_unverified")
++		}
++		if err = requireStrictCSVRecipient(ctx, wa, to, lid); err != nil {
++			return fail("identity_unverified")
++		}
++		if ctx.Err() != nil || !guard.GuardedLoggedIn() || !wandGate(cfg) {
++			return fail("receiver_guard")
++		}
++		if pacer.enabled() && !pacer.wait(ctx) {
++			return fail("send_guard_failed")
++		}
++		if ctx.Err() != nil || !guard.GuardedLoggedIn() || !wandGate(cfg) {
++			return fail("receiver_guard")
++		}
++		if err = warnRapidSendIfNeeded(a.StoreDir(), time.Now(), io.Discard); err != nil {
++			return fail("send_guard_failed")
++		}
++		started := false
++		active := func() error {
++			if ctx.Err() != nil || !guard.GuardedLoggedIn() || !wandGate(cfg) {
++				return errors.New("guarded receiver session changed")
++			}
++			return nil
++		}
++		sent, err := sendFileData(ctx, a, to, approval.Filename, req.Payload, sendFileOptions{
++			filename: approval.Filename, caption: req.Caption, mimeOverride: "text/csv", mediaAs: "document", exactRoute: lid,
++			beforeUpload: func() error {
++				if err := active(); err != nil {
++					return err
++				}
++				if err := begin(); err != nil {
++					return err
++				}
++				started = true
++				return nil
++			},
++			beforeSubmit: active,
++		})
++		if !started {
++			return fail("upload_not_started")
++		}
++		if pacer.enabled() {
++			pacer.record()
++		}
++		if err != nil || sent.meta["name"] != approval.Filename || sent.meta["mime_type"] != "text/csv" ||
++			sent.meta["media"] != "document" || sent.meta["ptt"] != "false" {
++			return wandCSVResult{Status: "uncertain", Code: "transport_or_receipt"}
++		}
++		code := ""
++		if sent.storeWarning != nil {
++			code = "local_history_warning"
++		}
++		return wandCSVResult{Status: "accepted", Code: code, ID: sent.id}
++	})
++}
++
++func newWandReceiverCSVClient(flags *rootFlags) *cobra.Command {
++	var dir, approval, signature, file, caption, priorApproval string
++	cmd := &cobra.Command{Use: "wand-receiver-csv", Short: "Submit an independently signed strict CSV to the guarded local receiver", Args: cobra.NoArgs,
++		RunE: func(cmd *cobra.Command, args []string) error {
++			if !flags.asJSON {
++				return errors.New("guarded CSV client requires --json")
++			}
++			if err := flags.requireWritable(); err != nil {
++				return err
++			}
++			if err := checkOutboundMediaPath(file); err != nil {
++				return errors.New("guarded CSV media is outside the configured policy")
++			}
++			approvalRaw, err := wandReadFile(approval, 4096)
++			if err != nil {
++				return err
++			}
++			sig, err := wandReadFile(signature, ed25519.SignatureSize)
++			if err != nil {
++				return err
++			}
++			data, err := wandReadFile(file, wandCSVMax)
++			if err != nil {
++				return err
++			}
++			cap, err := wandReadFile(caption, 1000)
++			if err != nil {
++				return err
++			}
++			req := wandCSVRequest{Approval: approvalRaw, Signature: sig, Payload: data, Caption: string(cap)}
++			if priorApproval != "" {
++				prior, err := wandReadFile(priorApproval, 4096)
++				if err != nil {
++					return err
++				}
++				req.PriorApproval = prior
++			}
++			res, err := requestWandCSV(context.Background(), dir, req)
++			if err != nil {
++				return err
++			}
++			if err = out.WriteJSON(os.Stdout, res); err != nil {
++				return err
++			}
++			if res.Status != "accepted" {
++				return fmt.Errorf("guarded CSV not accepted; inspect the local phase without retrying")
++			}
++			return nil
++		},
++	}
++	cmd.Flags().StringVar(&dir, "receiver-dir", "", "private journal directory used by guarded receiver")
++	cmd.Flags().StringVar(&approval, "approval-file", "", "private signed consent JSON")
++	cmd.Flags().StringVar(&signature, "signature-file", "", "private raw Ed25519 signature")
++	cmd.Flags().StringVar(&priorApproval, "prior-approval-file", "", "preserved owner-only initial r1 approval, for separately signed legacy recovery only")
++	cmd.Flags().StringVar(&file, "file", "", "owner-only approved CSV")
++	cmd.Flags().StringVar(&caption, "caption-file", "", "owner-only approved caption")
++	return cmd
++}
+diff --git a/cmd/wacli/wand_receiver_csv_test.go b/cmd/wacli/wand_receiver_csv_test.go
+new file mode 100644
+index 0000000..9afc1ad
+--- /dev/null
++++ b/cmd/wacli/wand_receiver_csv_test.go
+@@ -0,0 +1,188 @@
++package main
++
++import (
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestWandGuardedReceiverSignedLocalEntryPoint(t *testing.T) {
++	base, err := os.MkdirTemp("/tmp", "wgc")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(base)
++	base, err = filepath.EvalSymlinks(base)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	const pn, lid, account = "15550001001@s.whatsapp.net", "17770000005@lid", "15550000000@s.whatsapp.net"
++	cfg := wandReceiverPolicy{dir: base, store: "/synthetic/receiver", account: account, to: pn, publicKey: pub}
++	var uploads atomic.Int32
++	stop, err := startWandCSVReceiver(context.Background(), cfg, func(ctx context.Context, a wandCSVConsent, req wandCSVRequest, enteringUpload func() error) wandCSVResult {
++		if err := enteringUpload(); err != nil {
++			return wandCSVResult{Status: "not_uploaded", Code: "local_guard"}
++		}
++		uploads.Add(1)
++		return wandCSVResult{Status: "accepted", ID: "SYNTHETIC123"}
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stop()
++	makeReq := func(data []byte, address string) wandCSVRequest {
++		a := wandCSVConsent{Version: 1, Operation: "wand-receiver-csv", Store: cfg.store, Account: account,
++			To: address, LID: lid, Filename: "tasks.csv", PayloadSHA: wandDigest(data), CaptionSHA: wandDigest([]byte("caption")),
++			ExpiresAt: time.Now().Add(time.Minute).Unix()}
++		raw, err := json.Marshal(a)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return wandCSVRequest{Approval: raw, Signature: ed25519.Sign(priv, raw), Payload: data, Caption: "caption"}
++	}
++	good := makeReq([]byte("Task\nজয়া\n"), pn)
++	file := filepath.Join(base, "wand-csv-"+wandIntent(pn, good.Payload)+".intent")
++	request := func(req wandCSVRequest) wandCSVResult {
++		out, err := requestWandCSV(context.Background(), base, req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return out
++	}
++	bad := good
++	bad.Signature = make([]byte, 64)
++	if got := request(bad); got.Status != "not_uploaded" {
++		t.Fatalf("wrong signature: %+v", got)
++	}
++	bad = good
++	bad.Payload = []byte("Task\nchanged\n")
++	if got := request(bad); got.Status != "not_uploaded" {
++		t.Fatalf("changed bytes: %+v", got)
++	}
++	if got := request(makeReq([]byte("Task\nX\n"), "15550001002@s.whatsapp.net")); got.Status != "not_uploaded" {
++		t.Fatalf("wrong DM: %+v", got)
++	}
++	if got := request(makeReq([]byte("Task\n\u200b=1\n"), pn)); got.Status != "not_uploaded" {
++		t.Fatalf("formula: %+v", got)
++	}
++	if uploads.Load() != 0 {
++		t.Fatal("action before approval")
++	}
++	if got := request(good); got.Status != "accepted" || got.ID != "SYNTHETIC123" {
++		t.Fatalf("approved: %+v", got)
++	}
++	if got := request(good); got.Status != "not_uploaded" || got.Code != "intent_exists" {
++		t.Fatalf("replay: %+v", got)
++	}
++	if _, err := os.Stat(file); err != nil {
++		t.Fatal(err)
++	}
++	if uploads.Load() != 1 {
++		t.Fatalf("uploads=%d", uploads.Load())
++	}
++	cli := makeReq([]byte("Task\nDistinct signed CLI\n"), pn)
++	paths := make(map[string]string)
++	for n, b := range map[string][]byte{"approval": cli.Approval, "signature": cli.Signature, "document": cli.Payload, "caption": []byte(cli.Caption)} {
++		path := filepath.Join(base, n)
++		if err := os.WriteFile(path, b, 0600); err != nil {
++			t.Fatal(err)
++		}
++		paths[n] = path
++	}
++	stdout, stderr, err := runPresenceDelegateHelper(t, []string{"--json", "wand-receiver-csv",
++		"--receiver-dir", base, "--approval-file", paths["approval"], "--signature-file", paths["signature"],
++		"--file", paths["document"], "--caption-file", paths["caption"]})
++	if err != nil || stderr != "" || !strings.Contains(stdout, `"status":"accepted"`) || uploads.Load() != 2 {
++		t.Fatalf("CLI integration: status %v, stdout %s stderr %s, uploads %d", err, stdout, stderr, uploads.Load())
++	}
++	prior := makeReq([]byte("Task\nPreviously reserved\n"), pn)
++	if err := os.WriteFile(filepath.Join(base, "wand-csv-"+wandIntent(pn, prior.Payload)+".intent"),
++		[]byte("reserved; do not automatically retry\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if got := request(prior); got.Code != "intent_exists" || uploads.Load() != 2 {
++		t.Fatalf("cross-lane replay allowed: %+v", got)
++	}
++
++}
++
++func TestWandGuardedReceiverDurableBoundaryAndNoResume(t *testing.T) {
++	temp, err := os.MkdirTemp("/tmp", "wgc")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(temp)
++	dir, err := filepath.EvalSymlinks(temp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := wandReceiverPolicy{dir: dir, store: "/synthetic/store", account: "15550000000@s.whatsapp.net",
++		to: "15550001001@s.whatsapp.net", publicKey: pub}
++	fake := func(ctx context.Context, a wandCSVConsent, r wandCSVRequest, begin func() error) wandCSVResult {
++		if a.Filename == "pre.csv" {
++			return wandCSVResult{Status: "not_uploaded", Code: "identity_unverified"}
++		}
++		if err := begin(); err != nil {
++			t.Fatal(err)
++		}
++		if err := begin(); err == nil {
++			t.Error("same invocation marked upload twice")
++		}
++		return wandCSVResult{Status: "not_uploaded", Code: "not trustworthy after first upload"}
++	}
++	for _, name := range []string{"pre.csv", "post.csv"} {
++		data := []byte("Task\n" + name + "\n")
++		a := wandCSVConsent{Version: 1, Operation: "wand-receiver-csv", Store: cfg.store, Account: cfg.account,
++			To: cfg.to, LID: "17770000005@lid", Filename: name, PayloadSHA: wandDigest(data), CaptionSHA: wandDigest([]byte("ok")),
++			ExpiresAt: time.Now().Add(time.Minute).Unix()}
++		raw, err := json.Marshal(a)
++		if err != nil {
++			t.Fatal(err)
++		}
++		req := wandCSVRequest{Approval: raw, Signature: ed25519.Sign(priv, raw), Payload: data, Caption: "ok"}
++		stop, err := startWandCSVReceiver(context.Background(), cfg, fake)
++		if err != nil {
++			t.Fatal(err)
++		}
++		got, err := requestWandCSV(context.Background(), dir, req)
++		stop()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if name == "pre.csv" && got.Status != "not_uploaded" || name == "post.csv" && got.Status != "uncertain" {
++			t.Fatalf("false phase: %+v", got)
++		}
++		stem := filepath.Join(dir, "wand-csv-"+wandIntent(a.To, data))
++		if _, err := os.Stat(stem + ".terminal"); err != nil {
++			t.Fatal(err)
++		}
++		_, err = os.Stat(stem + ".upload-start")
++		if name == "pre.csv" && !os.IsNotExist(err) || name == "post.csv" && err != nil {
++			t.Fatalf("wrong durable phase, stat=%v", err)
++		}
++		stop, err = startWandCSVReceiver(context.Background(), cfg, fake)
++		if err != nil {
++			t.Fatal(err)
++		}
++		got, err = requestWandCSV(context.Background(), dir, req)
++		stop()
++		if err != nil || got.Code != "intent_exists" {
++			t.Fatalf("resumed replay: %v %+v", err, got)
++		}
++	}
++}
+diff --git a/cmd/wacli/wand_receiver_recovery.go b/cmd/wacli/wand_receiver_recovery.go
+new file mode 100644
+index 0000000..b473f2f
+--- /dev/null
++++ b/cmd/wacli/wand_receiver_recovery.go
+@@ -0,0 +1,125 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"syscall"
++	"time"
++)
++
++var wandOpaqueHash = regexp.MustCompile(`^[a-f0-9]{64}$`)
++var wandLegacyStorePath = regexp.MustCompile(`^/[A-Za-z0-9_./-]+$`)
++
++type wandLegacyApproval struct {
++	Version   int    `json:"version"`
++	To        string `json:"to"`
++	LID       string `json:"lid"`
++	Store     string `json:"store"`
++	Digest    string `json:"digest"`
++	ExpiresAt int64  `json:"expires_at"`
++}
++
++type wandReceiverRecovery struct {
++	Version             int    `json:"version"`
++	Kind                string `json:"kind"`
++	PreviousSenderSHA   string `json:"previous_sender_sha256"`
++	PreviousApprovalSHA string `json:"previous_approval_sha256"`
++	OriginalIntentSHA   string `json:"original_intent_sha256"`
++	MarkerSHA           string `json:"marker_sha256"`
++	MarkerMtimeNS       int64  `json:"marker_mtime_ns"`
++	PreviousTerminated  bool   `json:"previous_terminated"`
++	SingletonVerified   bool   `json:"singleton_verified"`
++	NoMatchingReceipt   bool   `json:"no_matching_receipt"`
++	IndependentReview   bool   `json:"independent_review"`
++}
++
++func wandLegacyDigest(cfg wandReceiverPolicy, a wandCSVConsent, sender string) (string, error) {
++	if !wandLegacyStorePath.MatchString(cfg.store) || filepath.Clean(cfg.store) != cfg.store ||
++		!wandOpaqueHash.MatchString(sender) {
++		return "", errors.New("original identity format cannot be verified")
++	}
++	store, err := os.Lstat(cfg.store)
++	if err != nil || !store.IsDir() || !wandOwn(store) {
++		return "", errors.New("original paired store unavailable")
++	}
++	session, err := os.Lstat(filepath.Join(cfg.store, "session.db"))
++	if err != nil || !session.Mode().IsRegular() || !wandOwn(session) || session.Mode().Perm()&0022 != 0 ||
++		session.Sys().(*syscall.Stat_t).Nlink != 1 {
++		return "", errors.New("original paired identity unavailable")
++	}
++	s, d := store.Sys().(*syscall.Stat_t), session.Sys().(*syscall.Stat_t)
++	// Recreate Python r1's exact tuple representation only for the portable
++	// ASCII path subset above. No guessed escaping or identity migration.
++	identity := fmt.Sprintf("('%s', %d, %d, %d, %d)", cfg.store, s.Dev, s.Ino, d.Dev, d.Ino)
++	return wandLegacyDigestForIdentity(identity, a, sender)
++}
++
++func wandLegacyDigestForIdentity(identity string, a wandCSVConsent, sender string) (string, error) {
++	data, err := json.Marshal([]string{"wand-private-csv-v3", identity, a.To, a.LID, sender, a.PayloadSHA, a.Filename, a.CaptionSHA})
++	if err != nil {
++		return "", err
++	}
++	return wandDigest(data), nil
++}
++
++func wandEvidenceFile(path string, limit int) ([]byte, os.FileInfo, error) {
++	before, err := os.Lstat(path)
++	if err != nil {
++		return nil, nil, err
++	}
++	raw, err := wandReadFile(path, limit)
++	if err != nil {
++		return nil, nil, err
++	}
++	after, err := os.Lstat(path)
++	if err != nil || !os.SameFile(before, after) || before.ModTime() != after.ModTime() ||
++		int64(len(raw)) != after.Size() {
++		return nil, nil, errors.New("legacy evidence changed")
++	}
++	return raw, after, nil
++}
++
++func wandLegacyRecovery(cfg wandReceiverPolicy, a wandCSVConsent, req wandCSVRequest, stem string) (map[string]string, error) {
++	reject := errors.New("legacy recovery evidence could not be verified")
++	var proof wandReceiverRecovery
++	if len(a.Recovery) == 0 || len(req.PriorApproval) == 0 || len(req.PriorApproval) > 4096 ||
++		wandDecodeFlat(a.Recovery, &proof) != nil || proof.Version != 1 || proof.Kind != "legacy-r1-before-upload" ||
++		!proof.PreviousTerminated || !proof.SingletonVerified || !proof.NoMatchingReceipt || !proof.IndependentReview ||
++		proof.PreviousApprovalSHA != wandDigest(req.PriorApproval) {
++		return nil, reject
++	}
++	original, first, err := wandEvidenceFile(stem+".intent", 4096)
++	if err != nil || string(original) != "reserved; do not automatically retry\n" ||
++		proof.OriginalIntentSHA != wandDigest(original) {
++		return nil, reject
++	}
++	for _, suffix := range []string{".terminal", ".upload-start"} {
++		if _, err = os.Lstat(stem + suffix); !errors.Is(err, os.ErrNotExist) {
++			return nil, reject
++		}
++	}
++	var old wandLegacyApproval
++	expected, err := wandLegacyDigest(cfg, a, proof.PreviousSenderSHA)
++	if err != nil || wandDecodeFlat(req.PriorApproval, &old) != nil || old.Version != 2 || old.Digest != expected ||
++		old.Store != cfg.store || old.To != a.To || old.LID != a.LID ||
++		!time.Unix(old.ExpiresAt, 0).After(first.ModTime()) ||
++		time.Unix(old.ExpiresAt, 0).After(first.ModTime().Add(20*time.Minute)) {
++		return nil, reject
++	}
++	marker, mark, err := wandEvidenceFile(filepath.Join(cfg.store, ".last-send-at"), 256)
++	if err != nil || proof.MarkerSHA != wandDigest(marker) || mark.ModTime().UnixNano() != proof.MarkerMtimeNS ||
++		!mark.ModTime().Before(first.ModTime()) {
++		return nil, reject
++	}
++	prior, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(marker)))
++	if err != nil || !prior.Before(first.ModTime()) {
++		return nil, reject
++	}
++	return map[string]string{"original_intent_sha256": proof.OriginalIntentSHA,
++		"prior_approval_sha256": proof.PreviousApprovalSHA, "marker_sha256": proof.MarkerSHA}, nil
++}
+diff --git a/cmd/wacli/wand_receiver_recovery_test.go b/cmd/wacli/wand_receiver_recovery_test.go
+new file mode 100644
+index 0000000..b42ed41
+--- /dev/null
++++ b/cmd/wacli/wand_receiver_recovery_test.go
+@@ -0,0 +1,129 @@
++package main
++
++import (
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestWandGuardedLegacyRecoveryIsOneAppendOnlyAttempt(t *testing.T) {
++	tmp, err := os.MkdirTemp("/tmp", "wgr")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(tmp)
++	store, err := filepath.EvalSymlinks(tmp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	journal := filepath.Join(store, "j")
++	if err = os.Mkdir(journal, 0700); err != nil {
++		t.Fatal(err)
++	}
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := wandReceiverPolicy{dir: journal, store: store, account: "15550000000@s.whatsapp.net",
++		to: "15550001001@s.whatsapp.net", publicKey: pub}
++	now := time.Now()
++	data := []byte("Task\nSynthetic legacy\n")
++	note := "review these"
++	a := wandCSVConsent{Version: 1, Operation: "wand-receiver-csv", Store: store, Account: cfg.account,
++		To: cfg.to, LID: "17770000005@lid", Filename: "tasks.csv", PayloadSHA: wandDigest(data), CaptionSHA: wandDigest([]byte(note)),
++		ExpiresAt: now.Add(time.Minute).Unix()}
++	if err = os.WriteFile(filepath.Join(store, "session.db"), []byte("synthetic"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	first := filepath.Join(journal, "wand-csv-"+wandIntent(cfg.to, data))
++	original := []byte("reserved; do not automatically retry\n")
++	if err = os.WriteFile(first+".intent", original, 0600); err != nil {
++		t.Fatal(err)
++	}
++	marker := filepath.Join(store, ".last-send-at")
++	previous := now.Add(-2 * time.Hour)
++	mark := []byte(previous.UTC().Format(time.RFC3339Nano) + "\n")
++	if err = os.WriteFile(marker, mark, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err = os.Chtimes(marker, previous, previous); err != nil {
++		t.Fatal(err)
++	}
++	markerInfo, err := os.Stat(marker)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sender := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
++	oldDigest, err := wandLegacyDigest(cfg, a, sender)
++	if err != nil {
++		t.Fatal(err)
++	}
++	old, err := json.Marshal(wandLegacyApproval{Version: 2, To: a.To, LID: a.LID, Store: store, Digest: oldDigest,
++		ExpiresAt: now.Add(time.Minute).Unix()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	proof := wandReceiverRecovery{Version: 1, Kind: "legacy-r1-before-upload", PreviousSenderSHA: sender,
++		PreviousApprovalSHA: wandDigest(old), OriginalIntentSHA: wandDigest(original), MarkerSHA: wandDigest(mark),
++		MarkerMtimeNS: markerInfo.ModTime().UnixNano(), PreviousTerminated: true, SingletonVerified: true,
++		NoMatchingReceipt: true, IndependentReview: true}
++	if a.Recovery, err = json.Marshal(proof); err != nil {
++		t.Fatal(err)
++	}
++	raw, err := json.Marshal(a)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req := wandCSVRequest{Approval: raw, Signature: ed25519.Sign(priv, raw), Payload: data, Caption: note, PriorApproval: old}
++	uploads := 0
++	execute := func(ctx context.Context, a wandCSVConsent, req wandCSVRequest, begin func() error) wandCSVResult {
++		if err := begin(); err != nil {
++			t.Error(err)
++			return wandCSVResult{Status: "not_uploaded", Code: "boundary"}
++		}
++		uploads++
++		return wandCSVResult{Status: "accepted", ID: "SYNTHETIC098"}
++	}
++	bad := req
++	bad.PriorApproval = append(append([]byte{}, old...), byte(' '))
++	if got := wandExecute(context.Background(), cfg, bad, execute); got.Code != "legacy_evidence_unverified" || uploads != 0 {
++		t.Fatalf("bad approval reused: %+v", got)
++	}
++	if err = os.WriteFile(first+".terminal", []byte(`{"status":"uncertain"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if got := wandExecute(context.Background(), cfg, req, execute); got.Code != "legacy_evidence_unverified" || uploads != 0 {
++		t.Fatalf("ambiguous attempt was retried: %+v", got)
++	}
++	if err = os.Remove(first + ".terminal"); err != nil {
++		t.Fatal(err)
++	} // Synthetic fixture only.
++	if got := wandExecute(context.Background(), cfg, req, execute); got.Status != "accepted" || uploads != 1 {
++		t.Fatalf("guarded recovery failed: %+v", got)
++	}
++	if got := wandExecute(context.Background(), cfg, req, execute); got.Code != "intent_exists" || uploads != 1 {
++		t.Fatalf("replayed recovery: %+v", got)
++	}
++	if b, err := os.ReadFile(first + ".intent"); err != nil || string(b) != string(original) {
++		t.Fatal("overwrote original")
++	}
++	if _, err := os.Stat(first + ".retry.intent"); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestWandGuardedLegacyDigestMatchesPythonR1Vector(t *testing.T) {
++	const identity = "('/Users/example/.wacli-pilot', 16777234, 111, 16777234, 222)"
++	a := wandCSVConsent{To: "15550001001@s.whatsapp.net", LID: "17770000005@lid", Filename: "tasks.csv",
++		PayloadSHA: wandDigest([]byte("Task\nExample\n")), CaptionSHA: wandDigest([]byte("Review this.\n"))}
++	got, err := wandLegacyDigestForIdentity(identity, a, strings.Repeat("a", 64))
++	if err != nil || got != "2ca4f5c0a6ffa8526753fc7a97625410fc66a45cd4830a6cd8d16447e4433fee" {
++		t.Fatalf("legacy digest differs: %v %q", err, got)
++	}
++}
+diff --git a/internal/wa/client.go b/internal/wa/client.go
+index 4a6f4bb..bea429b 100644
+--- a/internal/wa/client.go
++++ b/internal/wa/client.go
+@@ -105,6 +105,13 @@ func (c *Client) IsConnected() bool {
+ 	return c.client != nil && c.client.IsConnected()
+ }
+ 
++// GuardedLoggedIn requires both a healthy live socket and completed WA login.
++func (c *Client) GuardedLoggedIn() bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.client != nil && c.client.IsConnected() && c.client.IsLoggedIn()
++}
++
+ func (c *Client) SetAutoReconnect(enabled bool) (bool, bool) {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
