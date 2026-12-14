@@ -164,3 +164,13 @@ Wand appends one separate private recovery intent with hashes linking the
 original reservation, proof and fresh consent. It never clears or rewrites
 any original record, and never tries a third time, including after a
 pre-upload failure of the single recovery.
+
+
+### Source-only signed MCP group text
+
+The shipped MCP remains read-only by default. An independently reviewed
+guarded receiver candidate can expose `send_group_text` and the separate
+`group_text_status` only under explicit signed-owner policy. See the
+[opt-in, identity review, signer and receipt contract](../tools/wacli-group-text/README.md).
+This is not enabled by a tool-call confirmation, installation alone, or
+publisher/launcher changes made without owner authorization.

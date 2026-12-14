@@ -148,3 +148,13 @@ structured attempts in this first overlay.
    Verify one healthy authenticated receiver, catch-up and preserved cursor
    and media evidence. Only manually reconcile stale endpoint ownership
    after confirming there is no live owner.
+
+
+The separately maintained [group-text overlay](../wacli-group-text/README.md)
+uses .4 with a stricter revocation-aware authority snapshot. Its supervisor
+continues to accept the previous qualified .2/.3 for **CSV-only** policy with
+the original descriptors and original per-document approvals. It explicitly
+rejects .4 for CSV-only and rejects any combined CSV/group policy, rather
+than silently invalidating historical consents or weakening live group
+revocation. Keep current CSV installations on their known-good binary and
+do not use the group-only .4 executable as a drop-in CSV upgrade.

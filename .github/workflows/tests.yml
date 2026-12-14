@@ -115,15 +115,19 @@ jobs:
           overlay="$PWD/tools/wacli-guarded-receiver/wacli-v0.20.0-guarded-receiver.patch"
           git -C "$src" apply --check "$overlay"
           git -C "$src" apply "$overlay"
-      - name: Go regressions and synthetic signed IPC
+          python3 -I -B tools/wacli-group-text/verify-overlay.py "$src"
+          group_overlay="$PWD/tools/wacli-group-text/wacli-v0.20.0-signed-group-text.patch"
+          git -C "$src" apply --check "$group_overlay"
+          git -C "$src" apply "$group_overlay"
+      - name: Go regressions, actual MCP manifest, and signed IPC revocation
         run: |
           cd "$RUNNER_TEMP/wacli-guarded-src"
           export WAND_GUARDED_PYTHON_PROJECT="$GITHUB_WORKSPACE"
           go mod verify
           go test ./cmd/wacli ./internal/app ./internal/wa
           go test -tags sqlite_fts5 ./cmd/wacli ./internal/app ./internal/wa
-          go test -race ./cmd/wacli -run '^TestWandGuarded'
+          go test -race ./cmd/wacli -run '^TestWand(GroupText|Guarded)'
           CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 \
-            -ldflags '-X main.version=0.20.0-wand-guarded-csv.2' \
+            -ldflags '-X main.version=0.20.0-wand-group-text.4' \
             -o "$RUNNER_TEMP/wacli-wand-guarded-csv" ./cmd/wacli
-          test "$("$RUNNER_TEMP/wacli-wand-guarded-csv" --version)" = "wacli 0.20.0-wand-guarded-csv.2"
+          test "$("$RUNNER_TEMP/wacli-wand-guarded-csv" --version)" = "wacli 0.20.0-wand-group-text.4"

@@ -11,7 +11,8 @@
       "args": [
         "-I",
         "-B",
-        "${CLAUDE_PLUGIN_ROOT}/whatsapp_read.py"
+        "${CLAUDE_PLUGIN_ROOT}/whatsapp_read.py",
+        "--read-only"
       ],
       "env": {
         "WHATSAPP_AGENT_CONFIG": "${WHATSAPP_AGENT_CONFIG:-}"

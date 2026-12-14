@@ -395,11 +395,12 @@ def run(args):
 def direct_journal_gate(journal):
     if not journal.is_current():
         raise ValueError("Direct transport journal changed.")
-    try:
-        os.stat(".wand-csv.sock", dir_fd=journal.fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    raise ValueError("The guarded receiver endpoint is active or needs reconciliation.")
+    for endpoint in (".wand-csv.sock", ".wand-group-v4.sock"):
+        try:
+            os.stat(endpoint, dir_fd=journal.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise ValueError("The guarded receiver endpoint is active or needs reconciliation.")
 
 
 def send_with_journal(args, settings, identity, approval, canonical_store, digest, logical, prefix, env, journal, data, caption):
