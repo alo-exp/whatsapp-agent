@@ -66,3 +66,30 @@ jobs:
         run: go mod verify
       - name: Build file-only payload tool
         run: go build -o "$RUNNER_TEMP/preview-payload" ./cmd/preview-payload
+
+  strict-csv-transport-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - name: Verify pinned upstream and apply strict transport patch
+        run: |
+          git clone --depth 1 --branch v0.20.0 https://github.com/openclaw/wacli.git "$RUNNER_TEMP/wacli-strict-src"
+          python3 -I -B tools/wacli-strict-csv/verify-source.py "$RUNNER_TEMP/wacli-strict-src"
+          patch="$PWD/tools/wacli-strict-csv/wacli-v0.20.0-wand-strict-csv.patch"
+          git -C "$RUNNER_TEMP/wacli-strict-src" apply --check "$patch"
+          git -C "$RUNNER_TEMP/wacli-strict-src" apply "$patch"
+      - name: Test and compile strict candidate without a WhatsApp session
+        run: |
+          cd "$RUNNER_TEMP/wacli-strict-src"
+          go mod verify
+          go test ./cmd/wacli ./internal/wa
+          go test -tags sqlite_fts5 ./cmd/wacli ./internal/wa
+          CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 -o "$RUNNER_TEMP/wacli-wand-strict-csv" ./cmd/wacli
+          test "$("$RUNNER_TEMP/wacli-wand-strict-csv" --version)" = "wacli 0.20.0-wand-strict-csv.1"

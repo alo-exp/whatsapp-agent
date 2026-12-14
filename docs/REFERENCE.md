@@ -54,45 +54,47 @@ Do not print packet contents to shared logs. Typical metadata includes a private
 
 ### Operator-only private CSV delivery
 
-This is not a plugin tool, and sending is disabled unless the operator sets
-`WAND_ENABLE_PRIVATE_CSV_SEND=1`. Use only after explicit approval of the
-exact private DM, document and caption, with the authorized singleton handoff.
-It does not stop, start, relink or reconfigure the receiver. It refuses the
-inherited read-only policy, unknown wacli environment selectors, store override
-mismatches, active pause/halt, a receiver send socket, and a locked or
-unverified store. It retains existing media-root and storage policies. Keep
-competing processes stopped for the entire handoff: v0.20.0 can delegate a
-send through its socket if the receiver starts during a lock race.
+This is not a plugin tool and does not manage the receiver. Sending requires
+a separately [built and verified strict sender](../tools/wacli-strict-csv/README.md),
+an authorized singleton handoff, `WAND_ENABLE_PRIVATE_CSV_SEND=1`, and an expiring
+operator approval. Never point the option at the receiver executable. Each
+invocation needs `--config /private/config.json`, `--sender /private/wacli-wand-strict-csv`,
+`--sender-sha256 REVIEWED_BUILD_SHA256`, and `--to EXACT_PINNED_DM_JID`.
 
-```sh
-python3 -I -B wand_send_csv.py plan --config /private/config.json --to APPROVED_DM_JID \
-  --file /private/tasks.csv --filename tasks.csv --caption-file /private/caption.txt
-```
+Run `wand_send_csv.py identity` with those options for an offline, read-only
+cached PN/LID candidate. Keep the output private; it is not authorization.
+If unavailable, ambiguous or not independently verifiable, stop. Run
+`wand_send_csv.py plan` with those options and also
+`--lid INDEPENDENTLY_VERIFIED_LID --file /private/tasks.csv --filename tasks.csv --caption-file /private/caption.txt`.
+The plan does not contact WhatsApp or invoke the binary.
 
-Use private owner-only files. After independently authorizing the exact
-recipient, CSV and caption, the local operator manually creates a separate
+Use owner-only private input files. After independently authorizing the exact
+phone JID, LID, CSV and caption, the local operator manually creates a separate
 owner-only (`0600`) approval JSON outside the checkout. Wand does not create
 it. It has exactly these keys (synthetic example; replace the digest with the
-plan's `approval` value, and use a Unix epoch integer up to 20 minutes ahead):
+plan's `approval` value and use a Unix epoch integer up to 20 minutes ahead):
 
 ```json
-{"version":1,"to":"15550001001@s.whatsapp.net","store":"/private/example-store","digest":"PLAN_DIGEST","expires_at":0}
+{"version":2,"to":"15550001001@s.whatsapp.net","lid":"17770000005@lid","store":"/private/example-store","digest":"PLAN_DIGEST","expires_at":0}
 ```
 
-Use the canonical store path. Re-run with `send` in place of `plan`, the
-same arguments, `--approval-file /private/approval.json` and the explicit
-opt-in. The digest binds the exact payload, recipient, display name, caption
-bytes and store directory identity. It is a consistency check, not consent.
-This trusts the local operator and is not a boundary against arbitrary code
-running as the same macOS user. The CSV must parse as bounded rectangular
-UTF-8; formula-leading fields are refused. Prefix deliberately literal
-spreadsheet-sensitive text with an apostrophe before approval.
+Use the canonical store path. Re-run with `send` in place of `plan`, the same
+arguments, `--approval-file /private/approval.json` and the explicit opt-in.
+The digest binds the binary SHA-256, both approved identifiers, exact private
+payload and caption, display name, store directory and paired session file
+identity. It is a consistency check, not consent. This trusts the local
+operator and is not a boundary against arbitrary code running as the same
+macOS user. It refuses inherited read-only policy on a send, unknown selectors,
+conflicting overrides and receiver pause/halt/lock/socket. The CSV must parse
+as bounded rectangular UTF-8; deliberately literal spreadsheet-sensitive
+fields need an apostrophe before approval.
 
-A durable local intent prevents a second submission with the same digest,
-including after an ambiguous result. Do not delete or reset the intent to
-retry. Wand invokes wacli once; its internal protocol retry behavior is
-separate. Verify any accepted message in the approved DM before claiming
-delivery. A response with `local_history_warning: true` means wacli accepted
+A durable local intent prevents a second submission with the same CSV bytes to the same phone
+JID, even with a recompiled sender or edited caption and after an ambiguous
+result. Do not delete or reset it to retry.
+Wand invokes strict wacli once for sending and does not call a receiver via
+IPC. SDK retransmission with the same ID may still occur. An accepted receipt
+identifies both exact approved addresses; verify the message in the approved DM
+before claiming delivery. `local_history_warning: true` means wacli accepted
 the send but could not record it locally; it does not authorize retry.
-Unexpected receipts or transport errors are reported without raw stdout or
-stderr.
+Unexpected receipts or errors are masked without raw stdout or stderr.

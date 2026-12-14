@@ -1,0 +1,15 @@
+{
+  "upstream": "https://github.com/openclaw/wacli",
+  "tag": "v0.20.0",
+  "commit": "a4f23eef7395473931e3a44c93eacd6ebebdc313",
+  "base_sha256": {
+    "go.mod": "8924410d735e07b04be09e899935dd9d5258ebf8cbb3429d03763c720896c830",
+    "go.sum": "91aea732824dc63ad6d2e0969b722bf386a5740dbfae182cf3d092e001434fec",
+    "cmd/wacli/root.go": "ed0f9e012fb499b705a0295660361720985c6c9c6c93fffbc4b3e9777618d5f9",
+    "cmd/wacli/send_file.go": "a5fc199854970c5a257f3827f57e721aa4a8f93f90008881706a01a6a877e19b",
+    "cmd/wacli/send_file_cmd.go": "64e6b08bfa466d1fc89706c2703d01fe4fb66c48bb35eed09ce95604cb93de88"
+  },
+  "patch_sha256": "7312801b8f5837c0dd8633675d62a9939b47bde0d3543fc557bb19419af03262",
+  "source_version": "0.20.0-wand-strict-csv.1",
+  "dependency": "go.mau.fi/whatsmeow@v0.0.0-20260921121126-35ae40906e74"
+}

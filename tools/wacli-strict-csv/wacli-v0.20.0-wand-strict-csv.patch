@@ -1,0 +1,471 @@
+diff --git a/cmd/wacli/root.go b/cmd/wacli/root.go
+index 98cae6b..1f09086 100644
+--- a/cmd/wacli/root.go
++++ b/cmd/wacli/root.go
+@@ -16,7 +16,7 @@ import (
+ 	"github.com/spf13/cobra"
+ )
+ 
+-const sourceVersion = "0.20.0"
++const sourceVersion = "0.20.0-wand-strict-csv.1"
+ 
+ var version string
+ 
+@@ -97,6 +97,7 @@ func execute(args []string) error {
+ 	rootCmd.AddCommand(newProfileCmd(&flags))
+ 	rootCmd.AddCommand(newDocsCmd(&flags))
+ 	rootCmd.AddCommand(newStoreCmd(&flags))
++	rootCmd.AddCommand(newStrictCSVIdentityCmd(&flags))
+ 
+ 	rootCmd.SetArgs(args)
+ 	if err := rootCmd.Execute(); err != nil {
+diff --git a/cmd/wacli/send_file.go b/cmd/wacli/send_file.go
+index 09e0e09..b98b4bc 100644
+--- a/cmd/wacli/send_file.go
++++ b/cmd/wacli/send_file.go
+@@ -49,6 +49,7 @@ type sendFileOptions struct {
+ 	replyTo       string
+ 	replyToSender string
+ 	ptt           bool
++	exactRoute    types.JID
+ }
+ 
+ type voiceNoteMetadata struct {
+@@ -168,7 +169,11 @@ func sendFile(ctx context.Context, a interface {
+ 	if isNewsletter {
+ 		id, err = a.WA().SendProtoMessageWithExtra(ctx, to, msg, up.Handle)
+ 	} else {
+-		id, err = a.WA().SendProtoMessage(ctx, to, msg)
++		route := to
++		if !opts.exactRoute.IsEmpty() {
++			route = opts.exactRoute
++		}
++		id, err = a.WA().SendProtoMessage(ctx, route, msg)
+ 	}
+ 	if err != nil {
+ 		return sendFileOutcome{}, err
+diff --git a/cmd/wacli/send_file_cmd.go b/cmd/wacli/send_file_cmd.go
+index df5f052..cf9cea3 100644
+--- a/cmd/wacli/send_file_cmd.go
++++ b/cmd/wacli/send_file_cmd.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"github.com/openclaw/wacli/internal/out"
+ 	"github.com/spf13/cobra"
++	"go.mau.fi/whatsmeow/types"
+ )
+ 
+ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+@@ -22,6 +23,8 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+ 	var replyTo string
+ 	var replyToSender string
+ 	var ptt bool
++	var strictCSV bool
++	var expectedLID string
+ 	postSendWait := postSendRetryReceiptWait
+ 
+ 	cmd := &cobra.Command{
+@@ -35,6 +38,31 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+ 			if err != nil {
+ 				return err
+ 			}
++			var toJID, routeJID types.JID
++			if strictCSV {
++				if mediaAs != "document" || mimeOverride != "text/csv" || filename == "" || pick != 0 || replyTo != "" || replyToSender != "" || ptt || flags.lockWait != 0 || !flags.asJSON {
++					return fmt.Errorf("strict CSV requires document type, text/csv, filename, JSON, no reply or picker, and no lock wait")
++				}
++				storeDir, err := strictCSVStore(flags)
++				if err != nil {
++					return err
++				}
++				for _, name := range []string{"session.db", "wacli.db"} {
++					if _, err := strictCSVStoreFile(storeDir, name); err != nil {
++						return err
++					}
++				}
++				toJID, err = exactCSVJID(to, strictPN)
++				if err != nil {
++					return err
++				}
++				routeJID, err = exactCSVJID(expectedLID, strictLID)
++				if err != nil {
++					return err
++				}
++			} else if expectedLID != "" {
++				return fmt.Errorf("approved LID requires strict CSV mode")
++			}
+ 			if err := flags.requireWritable(); err != nil {
+ 				return err
+ 			}
+@@ -47,6 +75,9 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+ 
+ 			a, lk, err := newApp(ctx, flags, true, false)
+ 			if err != nil {
++				if strictCSV {
++					return err
++				}
+ 				delegateFile := filePath
+ 				if abs, absErr := filepath.Abs(filePath); absErr == nil {
+ 					delegateFile = abs
+@@ -79,19 +110,35 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+ 				return err
+ 			}
+ 
+-			toJID, err := resolveRecipient(a, to, recipientOptions{pick: pick, asJSON: flags.asJSON})
+-			if err != nil {
+-				return err
++			if !strictCSV {
++				toJID, err = resolveRecipient(a, to, recipientOptions{pick: pick, asJSON: flags.asJSON})
++				if err != nil {
++					return err
++				}
++			} else if toJID.String() == a.WA().LinkedJID() || routeJID.String() == a.WA().LinkedLID() {
++				return fmt.Errorf("strict CSV refuses the paired account as recipient")
++			}
++			if strictCSV {
++				cached, err := cachedStrictCSVLID(ctx, a.StoreDir(), toJID)
++				if err != nil || cached != routeJID {
++					return fmt.Errorf("strict CSV approved LID does not match the paired store")
++				}
+ 			}
+ 			if err := a.Connect(ctx, false, nil); err != nil {
+ 				return err
+ 			}
+-			toJID = warmupRecipient(ctx, a.WA(), toJID, os.Stderr)
++			if strictCSV {
++				if err := requireStrictCSVRecipient(ctx, a.WA(), toJID, routeJID); err != nil {
++					return err
++				}
++			} else {
++				toJID = warmupRecipient(ctx, a.WA(), toJID, os.Stderr)
++			}
+ 			if err := warnRapidSendIfNeeded(a.StoreDir(), time.Now().UTC(), os.Stderr); err != nil {
+ 				return err
+ 			}
+ 
+-			res, err := runSendOperation(ctx, reconnectForSend(a), func(ctx context.Context) (sendFileOutcome, error) {
++			op := func(ctx context.Context) (sendFileOutcome, error) {
+ 				return sendFile(ctx, a, toJID, filePath, sendFileOptions{
+ 					filename:      filename,
+ 					caption:       caption,
+@@ -100,8 +147,15 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+ 					replyTo:       replyTo,
+ 					replyToSender: replyToSender,
+ 					ptt:           ptt,
++					exactRoute:    routeJID,
+ 				})
+-			})
++			}
++			var res sendFileOutcome
++			if strictCSV {
++				res, err = runStrictCSVSend(ctx, op)
++			} else {
++				res, err = runSendOperation(ctx, reconnectForSend(a), op)
++			}
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -110,18 +164,24 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+ 			waitForPostSendRetryReceipts(ctx, postSendWait)
+ 
+ 			if flags.asJSON {
+-				return out.WriteJSON(os.Stdout, addStoreWarning(map[string]any{
++				response := map[string]any{
+ 					"sent": true,
+ 					"to":   toJID.String(),
+ 					"id":   res.id,
+ 					"file": res.meta,
+-				}, res.storeWarning))
++				}
++				if strictCSV {
++					response["lid"] = routeJID.String()
++				}
++				return out.WriteJSON(os.Stdout, addStoreWarning(response, res.storeWarning))
+ 			}
+ 			fmt.Fprintf(os.Stdout, "Sent %s to %s (id %s)\n", res.meta["name"], toJID.String(), res.id)
+ 			return nil
+ 		},
+ 	}
+ 
++	cmd.Flags().BoolVar(&strictCSV, "wand-strict-csv", false, "require Wand strict CSV route and one attempt")
++	cmd.Flags().StringVar(&expectedLID, "wand-approved-lid", "", "exact separately approved WhatsApp LID")
+ 	cmd.Flags().StringVar(&to, "to", "", "recipient JID, phone number, or contact/group/chat name")
+ 	cmd.Flags().IntVar(&pick, "pick", 0, "when --to is ambiguous, pick the Nth match (1-indexed)")
+ 	cmd.Flags().StringVar(&filePath, "file", "", "path to file")
+diff --git a/cmd/wacli/send_file_strict.go b/cmd/wacli/send_file_strict.go
+new file mode 100644
+index 0000000..f22cc58
+--- /dev/null
++++ b/cmd/wacli/send_file_strict.go
+@@ -0,0 +1,124 @@
++package main
++
++import (
++	"context"
++	"database/sql"
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++
++	"github.com/openclaw/wacli/internal/out"
++	"github.com/spf13/cobra"
++	"go.mau.fi/whatsmeow/types"
++)
++
++var strictPN = regexp.MustCompile(`^[1-9][0-9]{7,14}@s\.whatsapp\.net$`)
++var strictLID = regexp.MustCompile(`^[1-9][0-9]{0,19}@lid$`)
++
++func exactCSVJID(raw string, pattern *regexp.Regexp) (types.JID, error) {
++	jid, err := types.ParseJID(raw)
++	if err != nil || !pattern.MatchString(raw) || jid.String() != raw || jid != jid.ToNonAD() {
++		return types.EmptyJID, fmt.Errorf("strict CSV requires an exact personal JID")
++	}
++	return jid, nil
++}
++
++type strictCSVIdentity interface {
++	whatsappRegistrationResolver
++	GetUserInfo(context.Context, []types.JID) (map[types.JID]types.UserInfo, error)
++	ResolveLIDToPN(context.Context, types.JID) types.JID
++}
++
++func requireStrictCSVRecipient(ctx context.Context, wa strictCSVIdentity, pn, lid types.JID) error {
++	registrations, err := wa.IsOnWhatsApp(ctx, []string{"+" + pn.User})
++	if err != nil || len(registrations) != 1 || !registrations[0].IsIn {
++		return fmt.Errorf("strict CSV could not confirm the exact approved phone JID")
++	}
++	reg := registrations[0]
++	pnReply := reg.JID == pn && (reg.PhoneNumber.IsEmpty() || reg.PhoneNumber == pn)
++	lidReply := reg.JID == lid && reg.PhoneNumber == pn
++	if !pnReply && !lidReply {
++		return fmt.Errorf("strict CSV registration does not confirm the approved identity")
++	}
++	info, err := wa.GetUserInfo(ctx, []types.JID{pn})
++	if err != nil || len(info) != 1 || info[pn].LID != lid || wa.ResolveLIDToPN(ctx, lid) != pn {
++		return fmt.Errorf("strict CSV could not confirm the exact approved bidirectional identity")
++	}
++	return nil
++}
++
++func runStrictCSVSend(ctx context.Context, uploadAndSend func(context.Context) (sendFileOutcome, error)) (sendFileOutcome, error) {
++	// Never re-enter this closure or allocate a replacement message ID.
++	return uploadAndSend(ctx)
++}
++
++func strictCSVStore(flags *rootFlags) (string, error) {
++	if !filepath.IsAbs(flags.storeDir) || flags.account != "" {
++		return "", fmt.Errorf("strict CSV requires an explicit absolute store and no account selector")
++	}
++	return resolveStoreDir(flags)
++}
++
++func strictCSVStoreFile(storeDir, name string) (string, error) {
++	path := filepath.Join(storeDir, name)
++	info, err := os.Lstat(path)
++	if err != nil || !info.Mode().IsRegular() {
++		return "", fmt.Errorf("strict CSV requires an existing regular paired store file")
++	}
++	return path, nil
++}
++
++func cachedStrictCSVLID(ctx context.Context, storeDir string, pn types.JID) (types.JID, error) {
++	path, err := strictCSVStoreFile(storeDir, "session.db")
++	if err != nil {
++		return types.EmptyJID, err
++	}
++	db, err := sql.Open("sqlite3", readOnlySessionSQLiteURI(path))
++	if err != nil {
++		return types.EmptyJID, err
++	}
++	defer db.Close()
++	var lidUser string
++	err = db.QueryRowContext(ctx, `SELECT f.lid FROM whatsmeow_lid_map AS f WHERE f.pn = ?
++        AND (SELECT COUNT(*) FROM whatsmeow_lid_map WHERE pn = f.pn) = 1
++        AND (SELECT COUNT(*) FROM whatsmeow_lid_map WHERE lid = f.lid) = 1`, pn.User).Scan(&lidUser)
++	if err != nil {
++		return types.EmptyJID, fmt.Errorf("strict CSV local identity could not be uniquely verified")
++	}
++	return exactCSVJID(lidUser+"@lid", strictLID)
++}
++
++func newStrictCSVIdentityCmd(flags *rootFlags) *cobra.Command {
++	var to string
++	cmd := &cobra.Command{
++		Use:   "wand-csv-identity",
++		Short: "Read only the locally cached LID for an exact phone JID (no network)",
++		RunE: func(cmd *cobra.Command, args []string) error {
++			if !flags.readOnly || !flags.asJSON {
++				return fmt.Errorf("strict CSV identity requires --read-only and --json")
++			}
++			storeDir, err := strictCSVStore(flags)
++			if err != nil {
++				return err
++			}
++			authed, _, err := readOnlyAuthStatus(storeDir)
++			if err != nil || !authed {
++				return fmt.Errorf("strict CSV identity requires an authenticated existing store")
++			}
++			pn, err := exactCSVJID(to, strictPN)
++			if err != nil {
++				return err
++			}
++			ctx, cancel := withTimeout(context.Background(), flags)
++			defer cancel()
++			lid, err := cachedStrictCSVLID(ctx, storeDir, pn)
++			if err != nil {
++				return err
++			}
++			return out.WriteJSON(os.Stdout, map[string]string{"to": pn.String(), "lid": lid.String(), "source": "local-cache"})
++		},
++	}
++	cmd.Flags().StringVar(&to, "to", "", "exact personal phone JID")
++	return cmd
++}
+diff --git a/cmd/wacli/send_file_strict_test.go b/cmd/wacli/send_file_strict_test.go
+new file mode 100644
+index 0000000..e072ba7
+--- /dev/null
++++ b/cmd/wacli/send_file_strict_test.go
+@@ -0,0 +1,141 @@
++package main
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"github.com/openclaw/wacli/internal/lock"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"go.mau.fi/whatsmeow/types"
++)
++
++type frozenRegistration struct {
++	result  []types.IsOnWhatsAppResponse
++	err     error
++	info    map[types.JID]types.UserInfo
++	reverse types.JID
++}
++
++func (r frozenRegistration) IsOnWhatsApp(context.Context, []string) ([]types.IsOnWhatsAppResponse, error) {
++	return r.result, r.err
++}
++
++func (r frozenRegistration) GetUserInfo(context.Context, []types.JID) (map[types.JID]types.UserInfo, error) {
++	return r.info, nil
++}
++
++func (r frozenRegistration) ResolveLIDToPN(context.Context, types.JID) types.JID {
++	return r.reverse
++}
++
++func TestStrictCSVDestination(t *testing.T) {
++	target, err := types.ParseJID("15550001001@s.whatsapp.net")
++	if err != nil {
++		t.Fatal(err)
++	}
++	good := []types.IsOnWhatsAppResponse{{IsIn: true, JID: target}}
++	lid, _ := types.ParseJID("17770000005@lid")
++	if err := requireStrictCSVRecipient(context.Background(), frozenRegistration{result: good, info: map[types.JID]types.UserInfo{target: {LID: lid}}, reverse: target}, target, lid); err != nil {
++		t.Fatal(err)
++	}
++	if err := requireStrictCSVRecipient(context.Background(), frozenRegistration{
++		result: []types.IsOnWhatsAppResponse{{IsIn: true, JID: lid, PhoneNumber: target}},
++		info:   map[types.JID]types.UserInfo{target: {LID: lid}}, reverse: target,
++	}, target, lid); err != nil {
++		t.Fatal(err)
++	}
++	other, _ := types.ParseJID("15550001002@s.whatsapp.net")
++	otherLID, _ := types.ParseJID("17770000006@lid")
++	for _, rejected := range []frozenRegistration{
++		{}, {result: []types.IsOnWhatsAppResponse{{IsIn: true, JID: other}}},
++		{result: []types.IsOnWhatsAppResponse{{IsIn: true, JID: lid}}},
++		{result: []types.IsOnWhatsAppResponse{{IsIn: false, JID: target}}},
++		{result: append(append([]types.IsOnWhatsAppResponse{}, good...), good...)},
++		{result: good, err: errors.New("registration unavailable")},
++		{result: []types.IsOnWhatsAppResponse{{IsIn: true, JID: lid, PhoneNumber: other}}},
++		{result: []types.IsOnWhatsAppResponse{{IsIn: true, JID: target, PhoneNumber: other}}},
++		{result: good, info: map[types.JID]types.UserInfo{target: {LID: otherLID}}, reverse: target},
++		{result: good, info: map[types.JID]types.UserInfo{target: {LID: lid}}, reverse: other},
++	} {
++		if err := requireStrictCSVRecipient(context.Background(), rejected, target, lid); err == nil {
++			t.Fatal("unverified or changed destination accepted")
++		}
++	}
++}
++
++func TestStrictCSVSingleAttempt(t *testing.T) {
++	calls := 0
++	sentinel := fmt.Errorf("retryable disconnect")
++	_, err := runStrictCSVSend(context.Background(), func(context.Context) (sendFileOutcome, error) {
++		calls++
++		return sendFileOutcome{}, sentinel
++	})
++	if calls != 1 || !errors.Is(err, sentinel) {
++		t.Fatalf("got attempts=%d err=%v", calls, err)
++	}
++}
++
++func TestStrictCSVRefusesDelegationWithStoreLocked(t *testing.T) {
++	skipPresenceDelegateSocketTestOnUnsupportedOS(t)
++	storeDir := shortPresenceDelegateStoreDir(t)
++	for _, name := range []string{"session.db", "wacli.db"} {
++		if err := os.WriteFile(filepath.Join(storeDir, name), nil, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	lk, err := lock.Acquire(storeDir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer lk.Release()
++	server := startPresenceDelegateTestSocket(t, storeDir, func(req sendDelegateRequest) sendDelegateResponse {
++		return sendDelegateResponse{OK: true, Sent: true}
++	})
++	defer server.stop()
++	_, stderr, err := runPresenceDelegateHelper(t, []string{
++		"--store", storeDir, "--json", "--timeout", "750ms", "--lock-wait", "0s",
++		"send", "file", "--wand-strict-csv", "--wand-approved-lid", "17770000005@lid", "--to", "15550001001@s.whatsapp.net",
++		"--file", "unused.csv", "--filename", "unused.csv", "--mime", "text/csv", "--as", "document",
++	})
++	if err == nil || !strings.Contains(stderr, "store is locked") {
++		t.Fatalf("expected lock refusal, got %v stderr=%s", err, stderr)
++	}
++	select {
++	case <-server.requests:
++		t.Fatal("strict transport contacted receiver")
++	default:
++	}
++}
++
++func TestStrictCSVLocalMappingOneToOneAndReadOnly(t *testing.T) {
++	dir := t.TempDir()
++	db, err := sql.Open("sqlite3", filepath.Join(dir, "session.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	if _, err := db.Exec("CREATE TABLE whatsmeow_lid_map (pn TEXT,lid TEXT); INSERT INTO whatsmeow_lid_map VALUES ('15550001001','17770000005');"); err != nil {
++		t.Fatal(err)
++	}
++	pn, _ := exactCSVJID("15550001001@s.whatsapp.net", strictPN)
++	lid, err := cachedStrictCSVLID(context.Background(), dir, pn)
++	if err != nil || lid.String() != "17770000005@lid" {
++		t.Fatalf("want exact LID, got %v (%v)", lid, err)
++	}
++	for _, fixture := range []string{"('15550001002','17770000005')", "('15550001001','17770000006')"} {
++		if _, err := db.Exec("INSERT INTO whatsmeow_lid_map VALUES " + fixture); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := cachedStrictCSVLID(context.Background(), dir, pn); err == nil {
++			t.Fatal("accepted ambiguous identity")
++		}
++		if _, err := db.Exec("DELETE FROM whatsmeow_lid_map WHERE rowid > 1"); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
