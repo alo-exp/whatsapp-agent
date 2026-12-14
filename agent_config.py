@@ -61,7 +61,7 @@ def _resolved(path):
         raise ConfigError('Configuration path invalid.') from None
 
 
-def load_config(path=None):
+def load_config(path=None, *, allow_archive_job=False):
     """Read explicit, environment-selected, or adjacent configuration.
 
     Relative setting paths are rejected; no store or chat scope is inferred.
@@ -75,10 +75,10 @@ def load_config(path=None):
         raw = config_path.read_text(encoding='utf-8')
     except (OSError, ValueError, TypeError, RuntimeError):
         raise ConfigError('Configuration unavailable or malformed.') from None
-    return parse_config(raw)
+    return parse_config(raw, allow_archive_job=allow_archive_job)
 
 
-def parse_config(raw):
+def parse_config(raw, *, allow_archive_job=False):
     """Validate a previously acquired settings snapshot without reopening it."""
     try:
         data = json.loads(raw)
@@ -87,6 +87,10 @@ def parse_config(raw):
     required = {'store', 'wacli', 'allowlist', 'allowlist_sha256',
                 'monitoring_dir', 'acknowledgment_owner'}
     optional = {'storage_limit_bytes', 'expected_groups', 'expected_direct_chats'}
+    if isinstance(data, dict) and 'archive_job_only' in data:
+        if not allow_archive_job or data['archive_job_only'] is not True:
+            raise ConfigError('Archive-job configuration cannot be used here.')
+        optional.add('archive_job_only')
     if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - optional:
         raise ConfigError('Configuration fields invalid.')
     store = _absolute(data['store'])
