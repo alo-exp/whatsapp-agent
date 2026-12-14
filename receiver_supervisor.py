@@ -72,10 +72,10 @@ def receiver_environment(store):
     return env
 
 
-def receiver_command(store, wacli):
+def receiver_command(store, wacli, *, guarded=()):
     return [wacli, "--events", "--store", str(store), "sync", "--follow",
             "--download-media", "--presence-mode", "normal", "--max-messages", "0",
-            "--max-reconnect", "0", "--stale-threshold", "2m"]
+            "--max-reconnect", "0", "--stale-threshold", "2m", *guarded]
 
 
 def readonly_doctor(store, wacli):
@@ -306,6 +306,7 @@ class Supervisor:
         if not isinstance(wacli, str) or not wacli or "\0" in wacli or not Path(wacli).is_absolute():
             raise ConfigError("Receiver executable must be absolute.")
         self.wacli = wacli
+        self.settings = settings
         self.storage_limit_bytes = BUDGET if settings is None and storage_limit_bytes is None else storage_limit_bytes
         if self.storage_limit_bytes is not None and (
                 type(self.storage_limit_bytes) is not int or self.storage_limit_bytes <= 0):
@@ -436,6 +437,16 @@ class Supervisor:
             if used >= self.storage_limit_bytes:
                 raise Halt("storage_limit")
 
+    def _guarded_launch_context(self, env):
+        if self.settings is None or self.settings.guarded_csv_receiver is None:
+            from contextlib import nullcontext
+            return nullcontext(((), ()))
+        try:
+            from guarded_receiver_config import guarded_launch
+        except ImportError:
+            raise Halt("guarded_receiver_runtime_unavailable") from None
+        return guarded_launch(self.settings, env)
+
     def _preflight(self):
         try:
             status = self.doctor()
@@ -561,18 +572,26 @@ class Supervisor:
             retries = 0
             while True:
                 self._controls(force_storage=True)
-                self._preflight()
-                # Separate an old partial record from this child's first event.
-                size = os.fstat(events.fileno()).st_size
-                if size and os.pread(events.fileno(), 1, size - 1) != b"\n":
-                    events.write(b"\n")
-                self._controls(force_storage=True)
-                self.tail = EventTail(events)
                 try:
-                    self.child = self.launch(receiver_command(self.store, self.wacli),
-                                             env=receiver_environment(self.store),
-                                             stdin=subprocess.DEVNULL, stdout=output,
-                                             stderr=events, close_fds=True)
+                    env = receiver_environment(self.store)
+                    with self._guarded_launch_context(env) as (guarded, pass_fds):
+                        self._preflight()
+                        # Separate an old partial record from this child's first event.
+                        size = os.fstat(events.fileno()).st_size
+                        if size and os.pread(events.fileno(), 1, size - 1) != b"\n":
+                            events.write(b"\n")
+                        self._controls(force_storage=True)
+                        self.tail = EventTail(events)
+                        launch_options = dict(env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                              stderr=events, close_fds=True)
+                        if guarded:
+                            launch_options["pass_fds"] = pass_fds
+                        self.child = self.launch(receiver_command(self.store, self.wacli, guarded=guarded),
+                                                 **launch_options)
+                except (ValueError, subprocess.SubprocessError):
+                    if self.settings is None or self.settings.guarded_csv_receiver is None:
+                        raise
+                    raise Halt("guarded_receiver_prevalidation_or_launch_failed") from None
                 except OSError as exc:
                     if exc.errno in (errno.EACCES, errno.EPERM):
                         raise Halt("launch_permission_denied") from None

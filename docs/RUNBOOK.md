@@ -41,6 +41,12 @@ The rendered plist includes absolute interpreter, runtime, config, working-direc
 
 Before installing/loading a plist, inspect existing jobs and authenticated store ownership. Replace or repair the existing single lifecycle; never start the legacy foreground launcher beside it. Installing into `~/Library/LaunchAgents` and running `launchctl bootstrap gui/UID /absolute/plist` are explicit account/service actions requiring the owner's applicable approval. They are intentionally not automated here. For an existing loaded, approved job use its established operational procedure; do not create a differently named job to bypass a failure.
 
+The default stock receiver needs no guarded-delivery runtime. The proposed
+guarded candidate is a separate explicitly approved deployment; its
+[operator prerequisites, validation and rollback](../tools/wacli-guarded-receiver/README.md)
+describe the additional Python files and pinned supervisor configuration.
+Do not substitute its binary into an ordinary configuration.
+
 The runtime directory contains `receiver_supervisor.py`, `agent_config.py` and private `agent-config.json`. Keep it independent of a Documents checkout or shell cwd. A live deployment may retain a validated no-argument plist that loads the adjacent private configuration. Validate every installed path and executable after relocation, not just the source template.
 
 ## Collect, review, acknowledge
