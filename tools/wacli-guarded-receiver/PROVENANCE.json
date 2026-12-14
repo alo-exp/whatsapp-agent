@@ -2,7 +2,7 @@
   "repo_base_commit": "840e37725af510531f10a6d7475a25cc02ba4a15",
   "upstream_commit": "a4f23eef7395473931e3a44c93eacd6ebebdc313",
   "strict_patch_sha256": "50f0cb9f4b89885bfbbeb6686f1427f14c75157d46e13ae99f1373c4cef2b4c1",
-  "overlay_sha256": "a3ed2a3394f7af2fe8a48729a1f277e43dbea7a1e3446735e5a7d77d4db77f1a",
+  "overlay_sha256": "c25ec95eb8dccfee6807c2b316edeb883f5e1a45896542b2b35f000731f5cd67",
   "strict_base_sha256": {
     "cmd/wacli/root.go": "088209f55e0b748e6eaa2f8a2c790b3685aadc16e3c177cf0e48a61bee3b8a13",
     "cmd/wacli/send_file.go": "12db990241463cd7a687fdb009a987da6674278910911691e88c9d702fce5455",

@@ -30,6 +30,13 @@ class ScopeError(ConfigError):
 
 
 @dataclass(frozen=True)
+class GuardedCSVReceiver:
+    policy_file: Path
+    policy_sha256: str
+    receiver_sha256: str
+
+
+@dataclass(frozen=True)
 class Settings:
     store: Path
     wacli: str
@@ -40,6 +47,7 @@ class Settings:
     storage_limit_bytes: Optional[int] = 5 * 1024 ** 3
     expected_groups: Optional[int] = None
     expected_direct_chats: Optional[int] = None
+    guarded_csv_receiver: Optional[GuardedCSVReceiver] = None
 
 
 def _absolute(value):
@@ -86,7 +94,7 @@ def parse_config(raw, *, allow_archive_job=False):
         raise ConfigError('Configuration unavailable or malformed.') from None
     required = {'store', 'wacli', 'allowlist', 'allowlist_sha256',
                 'monitoring_dir', 'acknowledgment_owner'}
-    optional = {'storage_limit_bytes', 'expected_groups', 'expected_direct_chats'}
+    optional = {'storage_limit_bytes', 'expected_groups', 'expected_direct_chats', 'guarded_csv_receiver'}
     if isinstance(data, dict) and 'archive_job_only' in data:
         if not allow_archive_job or data['archive_job_only'] is not True:
             raise ConfigError('Archive-job configuration cannot be used here.')
@@ -122,9 +130,22 @@ def parse_config(raw, *, allow_archive_job=False):
         if key in data and (type(value) is not int or value < 0):
             raise ConfigError('Expected scope counts must be nonnegative integers.')
         counts[key] = value
+    guarded = None
+    if 'guarded_csv_receiver' in data:
+        value = data['guarded_csv_receiver']
+        keys = {'policy_file', 'policy_sha256', 'receiver_sha256'}
+        if (not isinstance(value, dict) or set(value) != keys
+                or any(not isinstance(value[k], str) or not re.fullmatch(r'[0-9a-f]{64}', value[k])
+                       for k in ('policy_sha256', 'receiver_sha256'))
+                or data.get('archive_job_only')):
+            raise ConfigError('Invalid guarded receiver configuration.')
+        policy = _absolute(value['policy_file'])
+        if source in _resolved(policy).parents or _resolved(policy) == source:
+            raise ConfigError('Guarded policy must be outside the source directory.')
+        guarded = GuardedCSVReceiver(policy, value['policy_sha256'], value['receiver_sha256'])
     return Settings(store=store, wacli=wacli, allowlist=allowlist,
                     allowlist_sha256=sha.lower(), monitoring_dir=monitoring,
-                    acknowledgment_owner=owner, storage_limit_bytes=budget,
+                    acknowledgment_owner=owner, storage_limit_bytes=budget, guarded_csv_receiver=guarded,
                     **counts)
 
 def load_scope(settings):

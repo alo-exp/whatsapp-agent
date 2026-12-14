@@ -18,6 +18,8 @@ import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_config import parse_config, parse_scope
+from guarded_journal import open_journal
+from guarded_receiver_config import validated_policy
 
 MAX_CSV = 1024 * 1024
 MAX_APPROVAL_SECONDS = 20 * 60
@@ -329,19 +331,6 @@ def validate_recovery(raw, to, lid, store, digest, original, terminal, *, now, l
     return link
 
 
-def durable_create(path, record):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(record, sort_keys=True) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-
-
 def gate(store):
     private(store.lstat(), is_dir=True)
     for name in MARKERS:
@@ -397,8 +386,24 @@ def run(args):
     validate_approval(approval, args.to, args.lid, canonical_store, digest, now=time.time())
     require_sender_version(binary, env)
     gate(settings.store)
-    journal = settings.monitoring_dir
-    private(journal.lstat(), is_dir=True)
+    with open_journal(settings.monitoring_dir) as journal:
+        if settings.guarded_csv_receiver is not None:
+            validated_policy(settings, journal)
+        return send_with_journal(args, settings, identity, approval, canonical_store, digest, logical, prefix, env, journal, data, caption)
+
+
+def direct_journal_gate(journal):
+    if not journal.is_current():
+        raise ValueError("Direct transport journal changed.")
+    try:
+        os.stat(".wand-csv.sock", dir_fd=journal.fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError("The guarded receiver endpoint is active or needs reconciliation.")
+
+
+def send_with_journal(args, settings, identity, approval, canonical_store, digest, logical, prefix, env, journal, data, caption):
+    direct_journal_gate(journal)
     check = subprocess.run(prefix + ["--read-only", "doctor"], capture_output=True, env=env,
                            stdin=subprocess.DEVNULL, timeout=30, check=True)
     health = success_data(check.stdout)
@@ -409,20 +414,21 @@ def run(args):
             or Path(health["store_dir"]).resolve() != settings.store.resolve()):
         raise ValueError("Authenticated unlocked store required.")
     gate(settings.store)
+    direct_journal_gate(journal)
     attempt = "wand-csv-" + intent_id(args.to, data)
-    original = journal / (attempt + ".intent")
+    original = journal.path / (attempt + ".intent")
     recovery_file = getattr(args, "recovery_file", None)
     if recovery_file is None:
-        durable_create(original, {"status": "reserved", "logical_sha256": logical})
+        journal.create(original.name, {"status": "reserved", "logical_sha256": logical})
     else:
         recovery = require_private_approval(recovery_file, "WAND_ENABLE_CSV_SINGLE_RECOVERY")
         def legacy_digest(sender):
             return authorization(args.to, data, args.filename, caption, identity, args.lid, sender)
         linkage = validate_recovery(recovery, args.to, args.lid, canonical_store, digest,
-                                    original, journal / (attempt + ".terminal"), now=time.time(),
+                                    original, journal.path / (attempt + ".terminal"), now=time.time(),
                                     logical=logical, legacy_digest=legacy_digest)
         attempt += ".retry"
-        durable_create(journal / (attempt + ".intent"), {"status": "reserved", "original": original.name,
+        journal.create(attempt + ".intent", {"status": "reserved", "original": original.name,
                                                          "logical_sha256": logical, "evidence": linkage})
     result = attempt_once(args, settings, identity, approval, canonical_store, digest, prefix, env, journal, data, caption)
     terminal = {"status": result["status"]}
@@ -431,8 +437,8 @@ def run(args):
     if result.get("code") in CHILD_PHASE_CODES:
         terminal["evidence"] = "strict-child-v1"
     try:
-        durable_create(journal / (attempt + ".terminal"), terminal)
-    except OSError:
+        journal.create(attempt + ".terminal", terminal)
+    except (OSError, ValueError):
         result["terminal_journal_warning"] = True
     return result
 
@@ -440,11 +446,12 @@ def run(args):
 def attempt_once(args, settings, identity, approval, canonical_store, digest, prefix, env, journal, data, caption):
     invoked = False
     try:
-        with tempfile.TemporaryDirectory(prefix="wand-csv-", dir=journal) as scratch:
+        with tempfile.TemporaryDirectory(prefix="wand-csv-", dir=journal.path) as scratch:
             payload = Path(scratch) / args.filename
             with os.fdopen(os.open(payload, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
                 f.write(data)
             gate(settings.store)
+            direct_journal_gate(journal)
             if store_identity(settings.store) != identity:
                 raise ValueError("The store changed during handoff.")
             sender_fingerprint(args.sender, args.sender_sha256)

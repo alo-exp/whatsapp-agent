@@ -18,9 +18,9 @@ cd .build/strict-csv-src
 go mod verify
 go test ./cmd/wacli ./internal/app ./internal/wa
 go test -tags sqlite_fts5 ./cmd/wacli ./internal/app ./internal/wa
-go test -race ./cmd/wacli -run '^TestWandGuarded'
+WAND_GUARDED_PYTHON_PROJECT=/absolute/Wand/checkout go test -race ./cmd/wacli -run '^TestWandGuarded'
 CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 \
-  -ldflags '-X main.version=0.20.0-wand-guarded-csv.1' \
+  -ldflags '-X main.version=0.20.0-wand-guarded-csv.2' \
   -o ../wacli-wand-guarded-csv ./cmd/wacli
 ```
 
@@ -31,20 +31,40 @@ legacy recovery. No build artifact is shipped or installed by this recipe.
 
 ## Intended approved scope
 
-Only an explicitly approved follow-mode receiver with its existing paired
-store may pass `--wand-guarded-csv-policy` (owner-only operator configuration).
-For that invocation, the dedicated socket replaces generic delegated
-sending; ordinary read-only or unchanged installs are not affected. The
-legacy generic socket is never a fallback.
+The stock receiver and its existing settings are unchanged unless the owner
+explicitly chooses this candidate. A simple guarded binary swap does not
+enable it: the candidate refuses sync before opening the store unless the
+normal supervisor provides validated policy and journal descriptors. The
+guarded candidate never starts the generic send socket, even on startup
+failure. The ordinary stock binary/launcher remains the default.
 
-Policy keys: `operator_public_key` (hex Ed25519 public key),
-`journal_directory` (canonical private `0700` **existing Wand monitoring
-journal inside the paired store**), `account` (linked phone JID), and `to`
-(independently confirmed and approved personal phone JID). A configured
-`WACLI_MEDIA_ROOTS` policy blocks this first in-memory design because it
-cannot attest path provenance inside the receiver. Do not remove or loosen
-that protection to enable it. Existing rate, quiet mode and storage limits
-must remain in place.
+The owner may add an optional configuration object (synthetic values):
+
+```json
+{"guarded_csv_receiver":{"policy_file":"/private/approved-guarded-policy.json","policy_sha256":"POLICY_BYTES_SHA256","receiver_sha256":"QUALIFIED_CANDIDATE_SHA256"}}
+```
+
+Use the qualified guarded executable in the existing `wacli` setting only for
+this explicitly approved normal receiver deployment. Install
+`guarded_receiver_config.py` and `guarded_journal.py` beside the supervised
+runtime in addition to its existing files. Do not edit launch arguments to
+supply descriptors yourself. Optional mode validates the configured executable
+SHA and version, policy SHA, pinned allowlist membership, and the real
+`Settings.monitoring_dir`. It hands an anonymous policy snapshot and open
+journal descriptor to the child. Both receiver and direct lane use that same
+private directory and its physical identity for exclusive creation; an
+alternate or replaced journal is rejected. The child revalidates the named
+directory and its inherited inode, and does not choose a state directory from
+caller input. Use the same authoritative configuration in both lanes.
+
+An owner-only policy contains exactly `operator_public_key` (hex raw Ed25519
+public key), `journal_directory` (the canonical absolute
+`Settings.monitoring_dir` under the paired store), `journal_device`,
+`journal_inode` (integer st_dev/st_ino from that exact directory),
+`account` (linked phone JID), and `to` (one independently approved,
+allowlisted personal phone JID). A configured `WACLI_MEDIA_ROOTS` policy blocks
+this first in-memory design. Do not remove it to enable the candidate. Existing
+rate, presence and storage settings remain in place.
 
 An independent operator signs the exact consent JSON bytes using an
 Ed25519 key unavailable to the receiver or normal agent. No candidate
@@ -67,6 +87,22 @@ stays uncertain. An accepted receipt binds the signed approval hash and exact
 document metadata but does not prove recipient display. Agency logs do not
 include the file, caption or original approval. Normal WhatsApp history and
 receiver logs retain their usual local private handling.
+
+## Owner signer provisioning (not automatic)
+
+No built-in independent signer provisioning is offered. The owner must
+provision an Ed25519 signing key in a separate trusted process/device and
+verify its public key out of band. Never give the private key to the agent,
+receiver, repository or host automation. An independent owner environment
+with OpenSSL 3+ can produce interoperable detached signatures:
+`openssl pkeyutl -sign -rawin -inkey OWNER_KEY -in REVIEWED_CONSENT -out SIGNATURE`.
+The receiver expects a raw 64-byte signature (not PEM/base64) and the
+hex encoding of the 32-byte raw Ed25519 public key. If exporting an OpenSSL
+SPKI DER Ed25519 public key, require the exact 44-byte encoding with prefix
+`302a300506032b6570032100`, followed by those 32 public bytes. Only copy the
+public key, exact reviewed consent and its detached signature to the approved
+private runtime. If the owner cannot independently provision and constrain
+that signing capability, do not enable sending.
 
 ## Optional legacy recovery
 
