@@ -145,7 +145,7 @@ def send(args):
                                         "text": args["text"]}}, ensure_ascii=False).encode()
     with open_journal(settings.monitoring_dir) as journal:
         validated_policy(settings, journal)
-        endpoint = journal.path / ".wand-csv.sock"
+        endpoint = journal.path / ".wand-group-v4.sock"
         info = os.stat(endpoint.name, dir_fd=journal.fd, follow_symlinks=False)
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError("The verified guarded receiver endpoint is not available.")

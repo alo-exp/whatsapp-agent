@@ -128,6 +128,6 @@ jobs:
           go test -tags sqlite_fts5 ./cmd/wacli ./internal/app ./internal/wa
           go test -race ./cmd/wacli -run '^TestWand(GroupText|Guarded)'
           CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 \
-            -ldflags '-X main.version=0.20.0-wand-guarded-csv.4' \
+            -ldflags '-X main.version=0.20.0-wand-group-text.4' \
             -o "$RUNNER_TEMP/wacli-wand-guarded-csv" ./cmd/wacli
-          test "$("$RUNNER_TEMP/wacli-wand-guarded-csv" --version)" = "wacli 0.20.0-wand-guarded-csv.4"
+          test "$("$RUNNER_TEMP/wacli-wand-guarded-csv" --version)" = "wacli 0.20.0-wand-group-text.4"

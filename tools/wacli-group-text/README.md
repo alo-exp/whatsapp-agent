@@ -25,7 +25,7 @@ go test ./cmd/wacli ./internal/app ./internal/wa
 go test -tags sqlite_fts5 ./cmd/wacli ./internal/app ./internal/wa
 go test -race ./cmd/wacli -run '^TestWand(GroupText|Guarded)'
 CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 \
-  -ldflags '-X main.version=0.20.0-wand-guarded-csv.4' \
+  -ldflags '-X main.version=0.20.0-wand-group-text.4' \
   -o ../wacli-wand-group-text ./cmd/wacli
 ```
 
@@ -42,10 +42,16 @@ as WHATSAPP_AGENT_CONFIG. The existing guarded receiver object retains
 pinned `policy_file`, `policy_sha256` and qualified `receiver_sha256`; the
 owner additionally sets `text_approval_inbox` to an absolute owner-only
 directory outside both source and paired store. Keep all settings private.
-No extra MCP environment variable or signer secret is used. This supervised, revocation-aware candidate requires the qualified .4
-receiver for guarded delivery. A stock configuration remains unchanged.
-The shipped Claude manifest forces read-only mode even if this configuration
-exists; only the Codex entry point is qualified for group-text sending.
+No extra MCP environment variable or signer secret is used. The
+supervisor requires the exact `wacli 0.20.0-wand-group-text.4` identity and
+pinned executable digest for group-only policy, and explicitly refuses
+to launch .2/.3 for it. Existing CSV-only .2/.3 policies keep their original
+version gate and two-descriptor handoff; do not change their executable or
+consents just to update the Python supervisor. A .4 candidate never starts
+under CSV-only or combined configuration. Stock and the separate direct CSV
+path remain unchanged, except they must not compete with an active guarded
+receiver. The shipped Claude manifest forces read-only mode; only the Codex
+entry point is qualified for group-text sending.
 
 The independently reviewed guarded receiver policy retains its existing
 journal identity, account, and public key. Add `group_text` containing
@@ -53,8 +59,9 @@ journal identity, account, and public key. Add `group_text` containing
 exact `{"jid":"123456789001@g.us","name":"Synthetic Group"}` entries. Each
 JID and name must occur as one unique approved group in that same pinned
 scope. The optional `group_text.allow_no_preview` boolean defaults to
-false. A group-text-only policy sets the policy's CSV `to` field to an
-empty string; this does not enable DMs. Update the pinned policy SHA through
+false. The group-text policy must set the CSV `to` field to the empty string.
+Do not add group text to an existing nonempty CSV `to` policy; both supervisor
+and .4 reject it. It does not enable DMs. Update the pinned policy SHA through
 the ordinary operator workflow. Never relax an existing storage, media,
 scope, network or approval policy to activate this capability. A group-only
 policy leaves media-root constraints in place and never opens an outgoing
@@ -196,3 +203,17 @@ revoke an already-running receiver, change/remove the exact canonical
 supervisor configuration, signer policy or allowlist being monitored. A
 signed approval from the superseded generation will not work through direct
 local IPC either.
+
+
+## Migration boundary: one receiver, two explicitly separate versions
+
+This release candidate does not support a combined config and does not
+convert historical CSV approvals to the newer live group-authority scheme.
+The existing .2/.3 CSV-only receiver remains on its original qualified binary
+and policy; it does not gain the .4 group revocation semantics or socket.
+Any future switch to .4 is a separately approved replacement of the normal
+one-receiver configuration, not a live binary swap, fallback, second
+connection, or re-pair. Use the guarded rollback procedure, preserve the
+journal, and obtain a new group-only approval policy. The .4 dedicated
+`.wand-group-v4.sock` never forwards to `.wand-csv.sock` or generic IPC;
+legacy guarded endpoints and old approvals cannot serve group text.

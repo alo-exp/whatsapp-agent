@@ -12,7 +12,8 @@ import unicodedata
 from agent_config import parse_scope
 from guarded_journal import open_journal
 
-TEXT_VERSION = b"wacli 0.20.0-wand-guarded-csv.4\n"
+TEXT_VERSION = b"wacli 0.20.0-wand-group-text.4\n"
+CSV_VERSIONS = {b"wacli 0.20.0-wand-guarded-csv.2\n", b"wacli 0.20.0-wand-guarded-csv.3\n"}
 PHONE = r"[1-9][0-9]{7,14}@s\.whatsapp\.net"
 
 
@@ -92,6 +93,8 @@ def validated_policy(settings, journal):
             not policy["to"] and not guard.text_approval_inbox):
         raise ValueError("Group text must explicitly opt in with a private owner approval inbox and scope.")
     if guard.text_approval_inbox is not None:
+        if policy["to"]:
+            raise ValueError("Combined guarded CSV and group text are not supported.")
         parse_group_policy(policy["group_text"], settings.allowlist_sha256, scope)
     return raw
 
@@ -138,11 +141,13 @@ def authority_material(settings):
                       sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def guarded_receiver_args(policy_fd, journal_fd, monitoring, authority_fd):
-    return ("--wand-guarded-csv-policy-fd", str(policy_fd),
+def guarded_receiver_args(policy_fd, journal_fd, monitoring, authority_fd=None):
+    args = ("--wand-guarded-csv-policy-fd", str(policy_fd),
             "--wand-guarded-csv-journal-fd", str(journal_fd),
-            "--wand-guarded-csv-monitoring-dir", str(monitoring),
-            "--wand-guarded-authority-fd", str(authority_fd))
+            "--wand-guarded-csv-monitoring-dir", str(monitoring))
+    if authority_fd is not None:
+        args += ("--wand-guarded-authority-fd", str(authority_fd))
+    return args
 
 
 def receiver_hash(path):
@@ -173,9 +178,23 @@ def guarded_launch(settings, env, *, probe=subprocess.run):
             raise ValueError("Guarded receiver executable checksum differs.")
         version = probe([settings.wacli, "--version"], env=env, capture_output=True,
                         stdin=subprocess.DEVNULL, timeout=5, check=True)
-        if (version.stdout != TEXT_VERSION
-                or version.stderr or not journal.is_current()):
+        text_mode = guard.text_approval_inbox is not None
+        versions = {TEXT_VERSION} if text_mode else CSV_VERSIONS
+        if (version.stdout not in versions or version.stderr or version.returncode != 0
+                or not journal.is_current()):
             raise ValueError("Guarded receiver executable or journal is unsupported.")
+        if not text_mode:
+            # Prior guarded CSV has no group capability or live authority
+            # descriptor. Preserve its exact validated launch protocol.
+            with tempfile.TemporaryFile(mode="w+b", dir=journal.path) as legacy_policy:
+                legacy_policy.write(raw)
+                legacy_policy.flush()
+                legacy_policy.seek(0)
+                if receiver_hash(settings.wacli) != guard.receiver_sha256 or not journal.is_current():
+                    raise ValueError("Guarded CSV executable or journal changed before launch.")
+                yield (guarded_receiver_args(legacy_policy.fileno(), journal.fd, journal.path),
+                       (legacy_policy.fileno(), journal.fd))
+            return
         authority = authority_material(settings)
         with tempfile.TemporaryFile(mode="w+b", dir=journal.path) as policy, \
              tempfile.TemporaryFile(mode="w+b", dir=journal.path) as proof:

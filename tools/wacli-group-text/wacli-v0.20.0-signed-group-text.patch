@@ -45,7 +45,7 @@ index d655d4c..2c2ce82 100644
  	cmd.Flags().StringVar(&sendSpacingFlag, "send-spacing", "", "pace delegated sends in follow mode by a fixed duration or random min-max range (e.g. 2s or 500ms-5s; default: disabled)")
 diff --git a/cmd/wacli/wand_group_text.go b/cmd/wacli/wand_group_text.go
 new file mode 100644
-index 0000000..098f860
+index 0000000..359afe2
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text.go
 @@ -0,0 +1,368 @@
@@ -384,7 +384,7 @@ index 0000000..098f860
 +			if !flags.asJSON || wandPrivateDir(dir) != nil || len(name) == 0 || len(name) > 160 {
 +				return errors.New("invalid guarded group review request")
 +			}
-+			path := filepath.Join(dir, wandCSVSocket)
++			path := filepath.Join(dir, wandGroupSocket)
 +			info, err := os.Lstat(path)
 +			if err != nil || info.Mode()&os.ModeSocket == 0 || !wandOwn(info) || info.Mode().Perm() != 0600 {
 +				return errors.New("verified guarded receiver unavailable")
@@ -419,10 +419,10 @@ index 0000000..098f860
 +}
 diff --git a/cmd/wacli/wand_group_text_mcp_test.go b/cmd/wacli/wand_group_text_mcp_test.go
 new file mode 100644
-index 0000000..29105b1
+index 0000000..bf70298
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text_mcp_test.go
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,258 @@
 +package main
 +
 +import (
@@ -432,6 +432,7 @@ index 0000000..29105b1
 +	"crypto/rand"
 +	"encoding/hex"
 +	"encoding/json"
++	"net"
 +	"os"
 +	"os/exec"
 +	"path/filepath"
@@ -527,6 +528,13 @@ index 0000000..29105b1
 +	if err != nil {
 +		t.Fatal(err)
 +	}
++	if _, err := os.Lstat(filepath.Join(journal, wandCSVSocket)); !os.IsNotExist(err) {
++		t.Fatal("group-only receiver exposed a legacy CSV socket")
++	}
++	if _, err := os.Lstat(filepath.Join(journal, wandGroupSocket)); err != nil {
++		t.Fatal("missing dedicated group socket:", err)
++	}
++
 +	defer stop()
 +	sign := func(id, body, memberVersion string, correct bool) {
 +		t.Helper()
@@ -639,6 +647,32 @@ index 0000000..29105b1
 +	list, err := readOnly.Output()
 +	if err != nil || strings.Contains(string(list), "send_group_text") || !strings.Contains(string(list), "search") {
 +		t.Fatalf("Claude entry did not stay read-only: %s %v", list, err)
++	}
++
++	// A stale legacy endpoint cannot serve the group if .4 is unavailable.
++	stop()
++	oldSocket, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(journal, wandCSVSocket), Net: "unix"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer oldSocket.Close()
++	callOnly := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": submit(successID, name, success)}
++	one, err := json.Marshal(callOnly)
++	if err != nil {
++		t.Fatal(err)
++	}
++	noDowngrade := exec.Command(entry.Command, entry.Args...)
++	noDowngrade.Dir = filepath.Join(project, entry.Cwd)
++	noDowngrade.Env = []string{"PATH=" + os.Getenv("PATH"), "WHATSAPP_AGENT_CONFIG=" + path}
++	noDowngrade.Stdin = bytes.NewReader(append(one, '\n'))
++	response, err := noDowngrade.Output()
++	if err != nil || !strings.Contains(string(response), `"isError":true`) {
++		t.Fatalf("old receiver did not fail closed: %s %v", response, err)
++	}
++	_ = oldSocket.SetDeadline(time.Now().Add(100 * time.Millisecond))
++	if oldConn, err := oldSocket.AcceptUnix(); err == nil {
++		oldConn.Close()
++		t.Fatal("MCP connected to the older CSV socket")
 +	}
 +
 +	if sends.Load() != 2 {
@@ -935,7 +969,7 @@ index 0000000..fcde379
 +}
 diff --git a/cmd/wacli/wand_guarded_authority_test.go b/cmd/wacli/wand_guarded_authority_test.go
 new file mode 100644
-index 0000000..cdc6fb9
+index 0000000..956455a
 --- /dev/null
 +++ b/cmd/wacli/wand_guarded_authority_test.go
 @@ -0,0 +1,303 @@
@@ -1010,7 +1044,7 @@ index 0000000..cdc6fb9
 +
 +func wandRawGroupIPCFit(t *testing.T, dir string, req wandTextRequest) wandTextResult {
 +	t.Helper()
-+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(dir, wandCSVSocket), Net: "unix"})
++	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(dir, wandGroupSocket), Net: "unix"})
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -1243,10 +1277,18 @@ index 0000000..cdc6fb9
 +	}
 +}
 diff --git a/cmd/wacli/wand_receiver_csv.go b/cmd/wacli/wand_receiver_csv.go
-index c7aac52..ea1b13c 100644
+index c7aac52..4141ca0 100644
 --- a/cmd/wacli/wand_receiver_csv.go
 +++ b/cmd/wacli/wand_receiver_csv.go
-@@ -37,25 +37,28 @@ var wandFilename = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,70}\.csv$`)
+@@ -29,6 +29,7 @@ import (
+ )
+ 
+ const wandCSVSocket = ".wand-csv.sock"
++const wandGroupSocket = ".wand-group-v4.sock"
+ const wandCSVMax = 1024 * 1024
+ const wandCSVDeadline = 45 * time.Second
+ const wandCSVWireMax = 2*wandCSVMax + 12288
+@@ -37,25 +38,28 @@ var wandFilename = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,70}\.csv$`)
  var wandMessageID = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
  
  type wandCSVConsent struct {
@@ -1291,7 +1333,7 @@ index c7aac52..ea1b13c 100644
  }
  
  type wandCSVResult struct {
-@@ -71,6 +74,12 @@ type wandReceiverPolicy struct {
+@@ -71,6 +75,12 @@ type wandReceiverPolicy struct {
  	publicKey               ed25519.PublicKey
  	spacing                 sendSpacing
  	journal                 *os.File
@@ -1304,7 +1346,7 @@ index c7aac52..ea1b13c 100644
  }
  
  type wandCSVExecutor func(context.Context, wandCSVConsent, wandCSVRequest, func() error) wandCSVResult
-@@ -200,7 +209,7 @@ func wandValidateConsent(cfg wandReceiverPolicy, req wandCSVRequest, now time.Ti
+@@ -200,7 +210,7 @@ func wandValidateConsent(cfg wandReceiverPolicy, req wandCSVRequest, now time.Ti
  	if a.Version != 1 || a.Operation != "wand-receiver-csv" || a.Store != cfg.store || a.Account != cfg.account ||
  		a.To != cfg.to || a.To == a.Account || !strictPN.MatchString(a.To) || !strictLID.MatchString(a.LID) ||
  		!due.After(now) || due.After(now.Add(20*time.Minute)) || !wandFilename.MatchString(a.Filename) ||
@@ -1313,7 +1355,7 @@ index c7aac52..ea1b13c 100644
  		len(req.Caption) > 1000 || !utf8.ValidString(req.Caption) || strings.TrimSpace(req.Caption) == "" ||
  		strings.ContainsRune(req.Caption, 0) || !wandCSVSafe(req.Payload) {
  		return a, errors.New("approval_scope_or_payload")
-@@ -269,7 +278,7 @@ func wandJournalAbsent(cfg wandReceiverPolicy, name string) bool {
+@@ -269,7 +279,7 @@ func wandJournalAbsent(cfg wandReceiverPolicy, name string) bool {
  }
  
  func wandGate(cfg wandReceiverPolicy) bool {
@@ -1322,16 +1364,29 @@ index c7aac52..ea1b13c 100644
  		return false
  	}
  	for _, marker := range []string{"PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json", ".send.sock"} {
-@@ -342,7 +351,7 @@ func wandExecute(ctx context.Context, cfg wandReceiverPolicy, req wandCSVRequest
+@@ -341,12 +351,19 @@ func wandExecute(ctx context.Context, cfg wandReceiverPolicy, req wandCSVRequest
+ 	return result
  }
  
++func wandSocketName(cfg wandReceiverPolicy) string {
++	if len(cfg.groups) > 0 {
++		return wandGroupSocket
++	}
++	return wandCSVSocket
++}
++
  func startWandCSVReceiver(parent context.Context, cfg wandReceiverPolicy, execute wandCSVExecutor) (func(), error) {
 -	if len(cfg.publicKey) != ed25519.PublicKeySize || !strictPN.MatchString(cfg.account) || !strictPN.MatchString(cfg.to) ||
 +	if len(cfg.publicKey) != ed25519.PublicKeySize || !strictPN.MatchString(cfg.account) || (!strictPN.MatchString(cfg.to) && len(cfg.groups) == 0) ||
  		cfg.account == cfg.to || !filepath.IsAbs(cfg.store) || !wandCurrentJournal(cfg) {
  		return nil, errors.New("invalid guarded receiver policy")
  	}
-@@ -391,7 +400,24 @@ func wandHandleReceiver(parent context.Context, conn *net.UnixConn, cfg wandRece
+-	path := filepath.Join(cfg.dir, wandCSVSocket)
++	path := filepath.Join(cfg.dir, wandSocketName(cfg))
+ 	// Never remove or replace an existing socket automatically. Stale ownership
+ 	// needs explicit operator reconciliation, not a potentially competing bind.
+ 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+@@ -391,7 +408,24 @@ func wandHandleReceiver(parent context.Context, conn *net.UnixConn, cfg wandRece
  	if err == nil && len(raw) <= wandCSVWireMax && ctx.Err() == nil {
  		var req wandCSVRequest
  		if wandDecodeFlat(raw, &req) == nil {
@@ -1351,13 +1406,13 @@ index c7aac52..ea1b13c 100644
 +					_ = json.NewEncoder(conn).Encode(cfg.inspectGroup(ctx, req.GroupReview))
 +					return
 +				}
-+			} else {
++			} else if len(cfg.groups) == 0 {
 +				result = wandExecute(ctx, cfg, req, execute)
 +			}
  		}
  	}
  	_ = json.NewEncoder(conn).Encode(result)
-@@ -435,17 +461,18 @@ func requestWandCSV(ctx context.Context, dir string, req wandCSVRequest) (wandCS
+@@ -435,17 +469,18 @@ func requestWandCSV(ctx context.Context, dir string, req wandCSVRequest) (wandCS
  	return result, nil
  }
  
@@ -1384,17 +1439,17 @@ index c7aac52..ea1b13c 100644
  		return cfg, errors.New("guarded receiver requires prevalidated supervisor descriptors and supported media policy")
  	}
  	policy := os.NewFile(uintptr(policyFD), "guarded-csv-policy")
-@@ -469,6 +496,9 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+@@ -469,6 +504,9 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
  	if err != nil || len(raw) > 4096 || wandDecodeFlat(raw, &doc) != nil {
  		return cfg, errors.New("invalid guarded receiver policy snapshot")
  	}
-+	if doc.To != "" && os.Getenv("WACLI_MEDIA_ROOTS") != "" {
-+		return cfg, errors.New("guarded CSV cannot prove the configured media-root policy")
++	if doc.To != "" || len(doc.GroupText) == 0 {
++		return cfg, errors.New("guarded .4 supports the group-text lane only, not CSV or combined policy")
 +	}
  	key, err := hex.DecodeString(doc.PublicKey)
  	canonical, storeErr := filepath.EvalSymlinks(store)
  	if err != nil || len(key) != ed25519.PublicKeySize || storeErr != nil || wandPrivateDir(canonical) != nil {
-@@ -481,6 +511,21 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+@@ -481,11 +519,26 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
  	}
  	cfg = wandReceiverPolicy{dir: monitoring, store: canonical, account: doc.Account, to: doc.To,
  		publicKey: ed25519.PublicKey(key), spacing: spacing, journal: journal}
@@ -1416,16 +1471,23 @@ index c7aac52..ea1b13c 100644
  	if !wandCurrentJournal(cfg) {
  		return wandReceiverPolicy{}, errors.New("guarded receiver journal descriptor identity differs")
  	}
-@@ -493,7 +538,7 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+-	if !wandGate(cfg) {
+-		return wandReceiverPolicy{}, errors.New("guarded receiver pause, halt or legacy socket present")
++	if !wandGate(cfg) || !wandJournalAbsent(cfg, wandCSVSocket) {
++		return wandReceiverPolicy{}, errors.New("guarded receiver pause, halt, or legacy socket present")
+ 	}
+ 	stat, err := journal.Stat()
+ 	if err != nil {
+@@ -493,7 +546,7 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
  	}
  	id := stat.Sys().(*syscall.Stat_t)
  	if doc.Device != int64(id.Dev) || doc.Inode != uint64(id.Ino) ||
 -		!strictPN.MatchString(cfg.account) || !strictPN.MatchString(cfg.to) || cfg.account == cfg.to {
-+		!strictPN.MatchString(cfg.account) || (cfg.to != "" && !strictPN.MatchString(cfg.to)) || (cfg.to == "" && len(cfg.groups) == 0) || cfg.account == cfg.to {
++		!strictPN.MatchString(cfg.account) || cfg.to != "" || len(cfg.groups) == 0 {
  		return wandReceiverPolicy{}, errors.New("guarded receiver journal identity or approval scope differs")
  	}
  	keep = true
-@@ -505,6 +550,9 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
+@@ -505,6 +558,9 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
  		return nil, errors.New("guarded receiver account differs from configured approval scope")
  	}
  	pacer := newSendPacer(cfg.spacing)
@@ -1435,7 +1497,7 @@ index c7aac52..ea1b13c 100644
  	return startWandCSVReceiver(ctx, cfg, func(ctx context.Context, approval wandCSVConsent, req wandCSVRequest, begin func() error) wandCSVResult {
  		ctx, cancel := context.WithCancel(ctx)
  		defer cancel()
-@@ -513,6 +561,7 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
+@@ -513,6 +569,7 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
  		if !ok {
  			return wandCSVResult{Status: "not_uploaded", Code: "session_not_confirmed"}
  		}
@@ -1444,10 +1506,23 @@ index c7aac52..ea1b13c 100644
  			switch evt.(type) {
  			case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure,
 diff --git a/cmd/wacli/wand_receiver_supervisor_test.go b/cmd/wacli/wand_receiver_supervisor_test.go
-index 4bc7b9f..b70face 100644
+index 4bc7b9f..fe00b4e 100644
 --- a/cmd/wacli/wand_receiver_supervisor_test.go
 +++ b/cmd/wacli/wand_receiver_supervisor_test.go
-@@ -65,6 +65,17 @@ func TestGuardedReceiverRequiresActualSupervisorJournalDescriptor(t *testing.T)
+@@ -56,8 +56,10 @@ func TestGuardedReceiverRequiresActualSupervisorJournalDescriptor(t *testing.T)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	data, err := json.Marshal(map[string]any{"operator_public_key": hex.EncodeToString(pub), "journal_directory": journal,
+-		"journal_device": int64(id.Dev), "journal_inode": uint64(id.Ino), "account": "15550000000@s.whatsapp.net", "to": "15550001001@s.whatsapp.net"})
++	doc := map[string]any{"operator_public_key": hex.EncodeToString(pub), "journal_directory": journal,
++		"journal_device": int64(id.Dev), "journal_inode": uint64(id.Ino), "account": "15550000000@s.whatsapp.net", "to": "",
++		"group_text": wandGroupPolicy{ScopeSHA: wandDigest([]byte("synthetic")), Groups: []wandPinnedGroup{{JID: "123456789001@g.us", Name: "Synthetic Group"}}}}
++	data, err := json.Marshal(doc)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -65,6 +67,60 @@ func TestGuardedReceiverRequiresActualSupervisorJournalDescriptor(t *testing.T)
  	if err := os.WriteFile(policy, data, 0600); err != nil {
  		t.Fatal(err)
  	}
@@ -1457,6 +1532,49 @@ index 4bc7b9f..b70face 100644
 +			t.Fatal(err)
 +		}
 +	}
++	groupPolicy := doc["group_text"]
++	for _, combined := range []bool{false, true} {
++		doc["to"] = "15550001001@s.whatsapp.net"
++		if !combined {
++			delete(doc, "group_text")
++		} else {
++			doc["group_text"] = groupPolicy
++		}
++		bad, err := json.Marshal(doc)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = os.WriteFile(policy, bad, 0600); err != nil {
++			t.Fatal(err)
++		}
++		_, authorityBytes := wandAuthorityFixture(t, config, policy, allowlist)
++		authorityFile := filepath.Join(store, "legacy-authority-fixture")
++		if err = os.WriteFile(authorityFile, authorityBytes, 0600); err != nil {
++			t.Fatal(err)
++		}
++		p, err := os.Open(policy)
++		if err != nil {
++			t.Fatal(err)
++		}
++		j, err := os.Open(journal)
++		if err != nil {
++			t.Fatal(err)
++		}
++		af, err := os.Open(authorityFile)
++		if err != nil {
++			t.Fatal(err)
++		}
++		pfd, jfd, afd := dupForGuardedTest(t, p), dupForGuardedTest(t, j), dupForGuardedTest(t, af)
++		p.Close()
++		j.Close()
++		af.Close()
++		if _, err := loadWandReceiverPolicy(pfd, jfd, afd, journal, store, sendSpacing{}); err == nil || !strings.Contains(err.Error(), "group-text lane only") {
++			t.Fatalf("guarded .4 accepted a CSV or combined policy (%v): %v", combined, err)
++		}
++	}
++	if err = os.WriteFile(policy, data, 0600); err != nil {
++		t.Fatal(err)
++	}
 +	_, raw := wandAuthorityFixture(t, config, policy, allowlist)
 +	authority := filepath.Join(store, "authority")
 +	if err := os.WriteFile(authority, raw, 0600); err != nil {
@@ -1465,7 +1583,7 @@ index 4bc7b9f..b70face 100644
  	for _, path := range []string{journal, other} {
  		p, err := os.Open(policy)
  		if err != nil {
-@@ -76,10 +87,16 @@ func TestGuardedReceiverRequiresActualSupervisorJournalDescriptor(t *testing.T)
+@@ -76,10 +132,16 @@ func TestGuardedReceiverRequiresActualSupervisorJournalDescriptor(t *testing.T)
  		}
  		// Duplicate handles, as production receives descriptors inherited into
  		// a separate process. Avoid two Go os.File owners for a test descriptor.
