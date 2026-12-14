@@ -1,0 +1,2 @@
+# Unified diff context contains an intentional prefix space before upstream tabs.
+tools/wacli-strict-csv/wacli-v0.20.0-wand-strict-csv.patch -whitespace

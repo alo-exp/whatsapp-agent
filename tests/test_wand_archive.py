@@ -6,7 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from agent_config import ConfigError, load_config
+from agent_config import ConfigError, load_config, parse_config
 from test_whatsapp_read import DM, GROUP, OUT, Fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,6 +116,8 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(out.stat().st_mode & 0o777, 0o700)
         with self.assertRaises(ConfigError):
             load_config(out / "agent.json")
+        with self.assertRaises(ConfigError):
+            parse_config((out / "agent.json").read_bytes())
         code, result = self.cli("coverage", config=out / "agent.json",
                                 chat="Exact approved by operator")
         self.assertEqual(code, 0)
