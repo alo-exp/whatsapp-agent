@@ -5,6 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 
+from agent_config import ConfigError, load_config
 from test_whatsapp_read import DM, GROUP, OUT, Fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,11 +22,11 @@ class ArchiveTest(unittest.TestCase):
         self.fx.add(OUT, "unapproved", ago=4100000)
         self.fx.add(DM, "other", ago=4100000)
 
-    def cli(self, cmd, *args, chat="sYNTHETIC grouP"):
+    def cli(self, cmd, *args, chat="sYNTHETIC grouP", config=None):
         r = subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "wand_archive.py"), cmd,
              *(["--chat", chat] if chat is not None else []), *map(str, args)],
-            env={**os.environ, "WHATSAPP_AGENT_CONFIG": str(self.fx.config)},
+            env={**os.environ, "WHATSAPP_AGENT_CONFIG": str(config or self.fx.config)},
             capture_output=True, text=True, check=False)
         return r.returncode, json.loads(r.stdout)
 
@@ -85,3 +86,60 @@ class ArchiveTest(unittest.TestCase):
         _, page = self.cli("read", "--start", boundary, "--end", boundary+6,
                            "--through-rowid", cov["snapshot_rowid"])
         self.assertNotIn("later-insert", [r["msg_id"] for r in page["messages"]])
+
+    def test_resolve_is_metadata_only_and_job_scope_is_separate(self):
+        import sqlite3
+        with sqlite3.connect(self.fx.db) as db:
+            db.execute("CREATE TABLE chats(jid TEXT, kind TEXT, name TEXT)")
+            db.executemany("INSERT INTO chats VALUES (?,?,?)", [
+                (OUT, "group", "Exact approved by operator"),
+                (DM, "dm", "Exact approved by operator"),
+                (GROUP, "group", "Private unrelated title"),
+            ])
+        local = ("--kind", "group", "--confirm-chat", "EXACT APPROVED BY OPERATOR")
+        code, answer = self.cli("resolve", *local, chat="Exact approved by operator")
+        self.assertEqual(code, 0)
+        self.assertEqual(answer["jid"], OUT)
+        self.assertNotIn("Private unrelated title", json.dumps(answer))
+        original = self.fx.snapshot()
+        out = self.fx.root / "dedicated-job"
+        cmd = (*local, "--job-dir", out, "--jid", OUT)
+        self.assertEqual(self.cli("prepare-job", *cmd, chat="Exact approved by operator")[0], 0)
+        self.assertEqual(self.cli("prepare-job", *cmd, chat="Exact approved by operator")[0], 2)
+        for path, content in original.items():
+            self.assertEqual((self.fx.root / path).read_bytes(), content)
+        scope = json.loads((out / "allowlist.json").read_text())
+        self.assertEqual([x["jid"] for x in scope["entries"]], [OUT])
+        cfg = json.loads((out / "agent.json").read_text())
+        self.assertNotEqual(cfg["monitoring_dir"], str(self.fx.monitoring))
+        self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+        with self.assertRaises(ConfigError):
+            load_config(out / "agent.json")
+        code, result = self.cli("coverage", config=out / "agent.json",
+                                chat="Exact approved by operator")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["stored_count"], 1)
+        self.assertNotEqual(self.cli("coverage", config=out / "agent.json",
+                                     chat="Synthetic group")[0], 0)
+
+    def test_resolve_rejects_ambiguous_groups_and_mismatched_confirmation(self):
+        import sqlite3
+        with sqlite3.connect(self.fx.db) as db:
+            db.execute("CREATE TABLE chats(jid TEXT, kind TEXT, name TEXT)")
+            db.executemany("INSERT INTO chats VALUES (?,?,?)", [
+                (OUT, "group", "Exact"), (GROUP, "group", "EXACT"),
+            ])
+        self.assertEqual(self.cli("resolve", "--kind", "group", "--confirm-chat", "exact",
+                                  chat="Exact"), (2, {"error": "ambiguous_exact_group"}))
+        self.assertEqual(self.cli("resolve", "--kind", "group", "--confirm-chat", "different",
+                                  chat="Exact"), (2, {"error": "exact_confirmation_required"}))
+
+    def test_archive_includes_quote_id_from_schema(self):
+        import sqlite3
+        with sqlite3.connect(self.fx.db) as db:
+            db.execute("ALTER TABLE messages ADD COLUMN quoted_msg_id TEXT")
+            db.execute("UPDATE messages SET quoted_msg_id='SYNTHETIC-ID' WHERE rowid=1")
+        start = self.fx.now - 4000000
+        code, out = self.cli("read", "--start", start, "--end", start+6, "--through-rowid", 3)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["messages"][0]["quoted_msg_id"], "SYNTHETIC-ID")

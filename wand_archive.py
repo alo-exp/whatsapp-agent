@@ -2,16 +2,20 @@
 import argparse
 from contextlib import contextmanager
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import re
+import stat
+import uuid
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from agent_config import BODY_SQL, EXCLUSIONS_SQL, load_config, load_scope
+from agent_config import BODY_SQL, EXCLUSIONS_SQL, JID_PATTERN, load_config, load_scope
 from whatsapp_read import _Fail, _check_private_dir, _check_private_file
 
 MAX_WINDOW = 31 * 86400
@@ -63,14 +67,97 @@ def database(settings):
 
 
 def timed(row, name):
-    rid, mid, ts, from_me, sender, sender_jid, excerpt, full_len = row
+    rid, mid, ts, from_me, sender, sender_jid, quoted_msg_id, excerpt, full_len = row
     return {
         "rowid": rid, "msg_id": mid, "sent_ts": ts,
         "sent_at_utc": datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(),
         "from_me": bool(from_me), "sender_name": (sender or "")[:256], "chat_name": name,
         "sender_jid": (sender_jid or "")[:128],
+        "quoted_msg_id": quoted_msg_id if isinstance(quoted_msg_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", quoted_msg_id) else None,
         "text": excerpt, "text_truncated": full_len > len(excerpt),
     }
+
+
+def configured(*, allow_archive_job=False):
+    cfg = os.environ.get("WHATSAPP_AGENT_CONFIG", "")
+    if not os.path.isabs(cfg):
+        raise ArchiveError("snapshot_or_scope_unavailable")
+    _check_private_file(cfg)
+    return load_config(cfg, allow_archive_job=allow_archive_job)
+
+
+def exact_group(args, settings):
+    wanted = args.chat.casefold()
+    if (not wanted.strip() or len(wanted) > 256 or len(args.confirm_chat) > 256
+            or wanted != args.confirm_chat.casefold()):
+        raise ArchiveError("exact_confirmation_required")
+    with database(settings) as conn:
+        # Matches full Unicode names, only in chat metadata and only for groups.
+        conn.create_function("matches_label", 1, lambda label: int(
+            isinstance(label, str) and len(label) <= 256 and label.casefold() == wanted))
+        rows = conn.execute(
+            "SELECT jid,name FROM chats WHERE kind=? AND matches_label(name)=1 LIMIT 2",
+            (args.kind,)).fetchall()
+    if not rows:
+        raise ArchiveError("no_exact_group_match")
+    if len(rows) != 1:
+        raise ArchiveError("ambiguous_exact_group")
+    jid, name = rows[0]
+    if not isinstance(jid, str) or not jid.endswith("@g.us") or not re.fullmatch(JID_PATTERN, jid):
+        raise ArchiveError("invalid_group_metadata")
+    return jid, name
+
+
+def write_job(args, settings, jid, name):
+    if args.jid != jid:
+        raise ArchiveError("verified_group_mismatch")
+    requested = Path(args.job_dir).expanduser()
+    if not requested.is_absolute() or requested.name in ("", ".."):
+        raise ArchiveError("invalid_job_directory")
+    target = requested.parent.resolve(strict=True) / requested.name
+    if any((p / ".git").exists() for p in [target.parent, *target.parent.parents]):
+        raise ArchiveError("invalid_job_directory")
+    store = settings.store.resolve(strict=True)
+    if target == store or store in target.parents:
+        raise ArchiveError("invalid_job_directory")
+    _check_private_dir(target.parent, "Job parent must be owner-only.")
+    parent = os.open(target.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    job = None
+    made = False
+    created = []
+    try:
+        info = os.fstat(parent)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ArchiveError("invalid_job_directory")
+        os.mkdir(target.name, 0o700, dir_fd=parent)
+        made = True
+        job = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+        scope = json.dumps({"entries": [{"jid": jid, "name": name}]}, ensure_ascii=True).encode()
+        config = {
+            "archive_job_only": True, "store": str(store), "wacli": settings.wacli,
+            "allowlist": str(target / "allowlist.json"),
+            "allowlist_sha256": hashlib.sha256(scope).hexdigest(),
+            "monitoring_dir": str(store / ("archive-unused-" + uuid.uuid4().hex)),
+            "acknowledgment_owner": "archive-read-only", "expected_groups": 1,
+            "expected_direct_chats": 0,
+        }
+        for filename, data in (("allowlist.json", scope), ("agent.json", json.dumps(config).encode())):
+            fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=job)
+            created.append(filename)
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+    except (OSError, ValueError):
+        if job is not None:
+            for filename in created:
+                os.unlink(filename, dir_fd=job)
+        if made:
+            os.rmdir(target.name, dir_fd=parent)
+        raise ArchiveError("job_directory_unavailable") from None
+    finally:
+        if job is not None:
+            os.close(job)
+        os.close(parent)
+    return {"status": "archive_job_created", "config_filename": "agent.json"}
 
 
 def archive(args):
@@ -85,11 +172,7 @@ def archive(args):
         0 < args.rowid <= args.through_rowid < 2**63 and 0 <= args.offset < 2**31
     ):
         raise ArchiveError("invalid_row_or_offset")
-    cfg = os.environ.get("WHATSAPP_AGENT_CONFIG", "")
-    if not os.path.isabs(cfg):
-        raise ArchiveError("snapshot_or_scope_unavailable")
-    _check_private_file(cfg)
-    settings = load_config(cfg)
+    settings = configured(allow_archive_job=True)
     _check_private_file(settings.allowlist)
     if settings.allowlist.stat().st_size > 1024 * 1024:
         raise ArchiveError("snapshot_or_scope_unavailable")
@@ -120,8 +203,9 @@ def archive(args):
                     "text_truncated": nx < size, "next_offset": nx if nx < size else None}
         columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
         sender_id = "sender_jid" if "sender_jid" in columns else "NULL"
+        quote_id = "quoted_msg_id" if "quoted_msg_id" in columns else "NULL"
         rows = conn.execute(
-            "SELECT rowid,msg_id,ts,from_me,sender_name," + sender_id + ",substr(" + BODY_SQL
+            "SELECT rowid,msg_id,ts,from_me,sender_name," + sender_id + "," + quote_id + ",substr(" + BODY_SQL
             + ",1,?),length(" + BODY_SQL + ") FROM messages WHERE " + where
             + " AND ts>=? AND ts<? AND rowid>? AND rowid<=? ORDER BY rowid ASC LIMIT ?",
             (TEXT_CHUNK, jid, args.start, args.end, args.after_rowid,
@@ -150,9 +234,23 @@ def main():
         if command == "message":
             p.add_argument("--rowid", type=int, required=True)
             p.add_argument("--offset", type=int, default=0)
+    for command in ("resolve", "prepare-job"):
+        p = sub.add_parser(command, help="Local exact-name operator approval only")
+        p.add_argument("--chat", required=True)
+        p.add_argument("--confirm-chat", required=True)
+        p.add_argument("--kind", choices=("group",), required=True)
+        if command == "prepare-job":
+            p.add_argument("--jid", required=True)
+            p.add_argument("--job-dir", required=True)
     args = parser.parse_args()
     try:
-        out = archive(args)
+        if args.command in ("resolve", "prepare-job"):
+            settings = configured()
+            jid, name = exact_group(args, settings)
+            out = ({"jid": jid, "chat_name": name} if args.command == "resolve"
+                   else write_job(args, settings, jid, name))
+        else:
+            out = archive(args)
     except ArchiveError as exc:
         print(json.dumps({"error": str(exc)}))
         return 2
