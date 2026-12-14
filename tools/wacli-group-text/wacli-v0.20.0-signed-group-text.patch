@@ -45,10 +45,10 @@ index d655d4c..2c2ce82 100644
  	cmd.Flags().StringVar(&sendSpacingFlag, "send-spacing", "", "pace delegated sends in follow mode by a fixed duration or random min-max range (e.g. 2s or 500ms-5s; default: disabled)")
 diff --git a/cmd/wacli/wand_group_text.go b/cmd/wacli/wand_group_text.go
 new file mode 100644
-index 0000000..359afe2
+index 0000000..fcafde0
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text.go
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,375 @@
 +package main
 +
 +import (
@@ -214,8 +214,8 @@ index 0000000..359afe2
 +	if !wandGate(cfg) || parent.Err() != nil {
 +		return result("not_uploaded", "local_guard")
 +	}
-+	// The two exclusive keys serve different purposes: replay of an exact
-+	// approval ID, and replaying identical final text with a fresh approval.
++	// Spend each verified approval before entering preflight. A new, independently
++	// signed approval is required even if this invocation never reaches submit.
 +	stem := filepath.Join(cfg.dir, "wand-group-approval-"+a.ApprovalID)
 +	state := filepath.Join(cfg.dir, "wand-group-payload-"+wandDigest([]byte("wand-group-text-v1\x00"+a.GroupJID+"\x00"+req.Text)))
 +	reservation := map[string]string{"status": "reserved", "approval_sha256": proofHash}
@@ -238,20 +238,24 @@ index 0000000..359afe2
 +		}
 +		return out
 +	}
-+	if err := wandNewRecord(cfg, state+".intent", reservation); err != nil {
-+		if errors.Is(err, os.ErrExist) {
-+			return finish(result("not_uploaded", "duplicate"))
-+		}
-+		return finish(result("not_uploaded", "local_guard"))
-+	}
 +	ctx, cancel := context.WithDeadline(parent, time.Unix(a.ExpiresAt, 0))
 +	defer cancel()
 +	started := false
++	boundaryRefusal := ""
 +	out := cfg.sendGroup(ctx, a, req.Text, func() error {
 +		if started || ctx.Err() != nil || !wandGate(cfg) {
 +			return errors.New("guarded group handoff changed")
 +		}
-+		if err := wandNewRecord(cfg, stem+".submit-start", map[string]string{"status": "submission_may_have_started"}); err != nil {
++		// This exclusive, durable create is both the cross-approval payload
++		// lock and the submit boundary. No SDK call may precede its success.
++		// A partially created record is never removed or interpreted as safe
++		// to retry, even if the journal reports a subsequent write/sync error.
++		marker := map[string]string{"status": "submission_may_have_started", "approval_sha256": proofHash}
++		if err := wandNewRecord(cfg, state+".intent", marker); err != nil {
++			boundaryRefusal = "local_guard"
++			if errors.Is(err, os.ErrExist) {
++				boundaryRefusal = "duplicate"
++			}
 +			return err
 +		}
 +		started = true
@@ -260,6 +264,9 @@ index 0000000..359afe2
 +	switch {
 +	case started && out.Status == "accepted" && wandMessageID.MatchString(out.ID):
 +	case !started && out.Status == "not_uploaded":
++		if boundaryRefusal != "" {
++			out = result("not_uploaded", boundaryRefusal)
++		}
 +	default:
 +		out = result("uncertain", "transport_uncertain")
 +	}
@@ -419,7 +426,7 @@ index 0000000..359afe2
 +}
 diff --git a/cmd/wacli/wand_group_text_mcp_test.go b/cmd/wacli/wand_group_text_mcp_test.go
 new file mode 100644
-index 0000000..bf70298
+index 0000000..7176e39
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text_mcp_test.go
 @@ -0,0 +1,258 @@
@@ -558,7 +565,7 @@ index 0000000..bf70298
 +	sign(successID, success, "P1", true)
 +	sign(uncertainID, uncertain, "P1", true)
 +	sign(badID, success, "P1", false)
-+	sign(staleID, "different draft", "stale", true)
++	sign(staleID, success, "stale", true)
 +	sign(newID, uncertain, "P1", true)
 +	call := func(tool string, args map[string]string) map[string]any {
 +		return map[string]any{"name": tool, "arguments": args}
@@ -575,7 +582,7 @@ index 0000000..bf70298
 +		{"tools/call", submit(successID, "Unapproved title", success)},
 +		{"tools/call", submit(successID, name, success+"!")},
 +		{"tools/call", submit(badID, name, success)},
-+		{"tools/call", submit(staleID, name, "different draft")},
++		{"tools/call", submit(staleID, name, success)},
 +		{"tools/call", submit(successID, name, success)},
 +		{"tools/call", call("group_text_status", map[string]string{"approval_id": successID})},
 +		{"tools/call", submit(uncertainID, name, uncertain)},
@@ -683,10 +690,10 @@ index 0000000..bf70298
 +func timeNowApproval() int64 { return time.Now().Add(time.Minute).Unix() }
 diff --git a/cmd/wacli/wand_group_text_test.go b/cmd/wacli/wand_group_text_test.go
 new file mode 100644
-index 0000000..4e6a9c7
+index 0000000..dd35a20
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text_test.go
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,205 @@
 +package main
 +
 +import (
@@ -698,6 +705,7 @@ index 0000000..4e6a9c7
 +	"os"
 +	"path/filepath"
 +	"strings"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -765,13 +773,32 @@ index 0000000..4e6a9c7
 +		}
 +		return wandTextRequest{Approval: bytes, Signature: ed25519.Sign(priv, bytes), Text: body}
 +	}
++	// A valid approval spent during fresh metadata checks must not consume
++	// the payload: only a separately signed new approval may proceed.
++	stale := a
++	stale.ApprovalID = strings.Repeat("a", 32)
++	stale.ParticipantVersion = "SYNTHETIC_STALE"
++	var checks atomic.Int32
++	cfg.sendGroup = func(context.Context, wandTextApproval, string, func() error) wandTextResult {
++		checks.Add(1)
++		return wandTextResult{Status: "not_uploaded", Code: "group_not_verified"}
++	}
++	for i := 0; i < 2; i++ {
++		if out := wandExecuteGroupText(context.Background(), cfg, req(stale)); out.Status != "not_uploaded" || out.Code != "group_not_verified" {
++			t.Fatalf("stale approval: %+v", out)
++		}
++	}
++	if checks.Load() != 1 {
++		t.Fatal("spent approval ran again")
++	}
++
 +	calls := 0
 +	cfg.sendGroup = func(ctx context.Context, a wandTextApproval, txt string, start func() error) wandTextResult {
 +		if txt != body || a.GroupJID != group {
 +			t.Fatal("changed recipient or body")
 +		}
 +		if err := start(); err != nil {
-+			t.Fatal(err)
++			return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
 +		}
 +		calls++
 +		return wandTextResult{Status: "uncertain", Code: "transport_uncertain"}
@@ -798,6 +825,78 @@ index 0000000..4e6a9c7
 +	}
 +	if _, err := os.Stat(filepath.Join(dir, "wand-group-approval-"+strings.Repeat("b", 32)+".terminal")); errors.Is(err, os.ErrNotExist) {
 +		t.Fatal("no terminal by approval ID")
++	}
++}
++
++// Two separately signed approvals may verify concurrently but only one can
++// cross the durable payload boundary, even while its receipt is pending.
++func TestWandGroupTextConcurrentApprovalSubmitsOnlyOnce(t *testing.T) {
++	dir, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	fd, err := os.Open(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer fd.Close()
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	authority, _ := wandWriteAuthorityFixture(t, dir)
++	const name, group, body = "Synthetic Group", "123456789001@g.us", "Synthetic parallel draft"
++	cfg := wandReceiverPolicy{dir: dir, journal: fd, store: "/synthetic", account: "15550000001@s.whatsapp.net",
++		publicKey: pub, groups: map[string]string{name: group}, scopeSHA: authority.scopeSHA(), authority: authority}
++	ready := make(chan struct{}, 2)
++	start := make(chan struct{})
++	var calls atomic.Int32
++	cfg.sendGroup = func(ctx context.Context, a wandTextApproval, txt string, begin func() error) wandTextResult {
++		ready <- struct{}{}
++		select {
++		case <-start:
++		case <-ctx.Done():
++			return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
++		}
++		if err := begin(); err != nil {
++			return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
++		}
++		calls.Add(1)
++		return wandTextResult{Status: "accepted", ID: "0123456789ABCDEF"}
++	}
++	results := make(chan wandTextResult, 2)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	for _, suffix := range []string{"1", "2"} {
++		a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ConsentMode: "full_preview", ApprovalID: strings.Repeat(suffix, 32),
++			Store: cfg.store, Account: cfg.account, GroupJID: group, GroupName: name, ScopeSHA: cfg.scopeSHA, AuthoritySHA: authority.epoch,
++			ParticipantVersion: "SYNTHETIC_A", TextSHA: wandDigest([]byte(body)), ExpiresAt: time.Now().Add(time.Minute).Unix()}
++		j, err := json.Marshal(a)
++		if err != nil {
++			t.Fatal(err)
++		}
++		go func() {
++			results <- wandExecuteGroupText(ctx, cfg, wandTextRequest{Approval: j, Signature: ed25519.Sign(priv, j), Text: body})
++		}()
++	}
++	for i := 0; i < 2; i++ {
++		select {
++		case <-ready:
++		case <-ctx.Done():
++			t.Fatal("both approvals must pass preflight")
++		}
++	}
++	close(start)
++	count := map[string]int{}
++	for i := 0; i < 2; i++ {
++		out := <-results
++		count[out.Status+":"+out.Code]++
++	}
++	if calls.Load() != 1 || count["accepted:"] != 1 || count["not_uploaded:duplicate"] != 1 {
++		t.Fatalf("unexpected invocation count or outcomes: %d %v", calls.Load(), count)
 +	}
 +}
 diff --git a/cmd/wacli/wand_guarded_authority.go b/cmd/wacli/wand_guarded_authority.go
