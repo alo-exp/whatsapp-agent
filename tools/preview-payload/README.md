@@ -45,4 +45,4 @@ Live payload generation was qualified on macOS arm64 using system Python 3.9.6 w
 
 ## Provenance and licensing
 
-The `internal/linkpreview` files are unmodified copies from openclaw/wacli v0.20.0. Their MIT license and pinned source identities are retained in [UPSTREAM.md](UPSTREAM.md) and [UPSTREAM-LICENSE](UPSTREAM-LICENSE). No new license is selected for the original code in this module; the repository's original code remains unlicensed.
+The `internal/linkpreview` files are unmodified copies from openclaw/wacli v0.20.0. Their MIT license and pinned source identities are retained in [UPSTREAM.md](UPSTREAM.md) and [UPSTREAM-LICENSE](UPSTREAM-LICENSE). Original additions use the project’s [MIT License](../../LICENSE).

@@ -93,10 +93,10 @@ This repository contains only reusable code, documentation and synthetic fixture
 
 ## Licensing
 
-No license has been selected for this project's original code. Repository access or publication does not itself grant an open-source license; the owner must choose one before wider redistribution. The monitor uses wacli as a separate external dependency under its [upstream MIT license](https://github.com/openclaw/wacli/blob/v0.20.0/LICENSE). The optional preview tool vendors two unmodified upstream preview source/test files under that license; their attribution and pinned provenance are retained in [UPSTREAM-LICENSE](tools/preview-payload/UPSTREAM-LICENSE) and [UPSTREAM.md](tools/preview-payload/UPSTREAM.md). No wacli binary is included.
+The original WhatsApp Agent and plugin code is available under the [MIT License](LICENSE). The monitor uses wacli as a separate external dependency under its [upstream MIT license](https://github.com/openclaw/wacli/blob/v0.20.0/LICENSE). The optional preview tool vendors two unmodified upstream preview source/test files under that license; their attribution and pinned provenance are retained in [UPSTREAM-LICENSE](tools/preview-payload/UPSTREAM-LICENSE) and [UPSTREAM.md](tools/preview-payload/UPSTREAM.md). No wacli binary is included.
 
 ## Read-only MCP plugin for Codex and Claude Code
 
-This private checkout packages `whatsapp-read` as a native, opt-in plugin for both hosts. Its `search` and `catch_up` tools read bounded excerpts from the receiver's local store using the pinned allowlist. Continue a page within the same plugin session. The collector keeps its own checkpoint, and the existing agent handles pairing, scheduled alerts, and authorized sending.
+This repository packages `whatsapp-read` as a native, opt-in plugin for both hosts. Its `search` and `catch_up` tools read bounded excerpts from the receiver's local store using the pinned allowlist. Continue a page within the same plugin session. The collector keeps its own checkpoint, and the existing agent handles pairing, scheduled alerts, and authorized sending.
 
 Set `WHATSAPP_AGENT_CONFIG` to the absolute path of your private config outside the checkout when launching the host. Follow the [setup and removal guide](help/PLUGINS.md).

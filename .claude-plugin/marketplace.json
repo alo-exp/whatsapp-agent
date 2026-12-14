@@ -4,7 +4,7 @@
     "name": "whatsapp-agent"
   },
   "metadata": {
-    "description": "Local, private-checkout marketplace for the read-only WhatsApp MCP plugin.",
+    "description": "Local checkout marketplace for the read-only WhatsApp MCP plugin.",
     "version": "0.1.0"
   },
   "plugins": [

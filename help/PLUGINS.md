@@ -2,6 +2,22 @@
 
 Activate the `whatsapp-read` plugin in either host to search or catch up on approved chats from the existing local store. Pairing, scheduled alerts, and authorized sending stay in the current agent.
 
+## Install from the Ālo Labs marketplace
+
+Add [alo-labs/agent-plugins](https://github.com/alo-labs/agent-plugins) as a marketplace, then install `whatsapp-read`:
+
+```text
+# Codex
+codex plugin marketplace add alo-labs/agent-plugins
+codex plugin add whatsapp-read@alo-labs-codex
+
+# Claude Code (inside a session)
+/plugin marketplace add alo-labs/agent-plugins
+/plugin install whatsapp-read@alo-labs
+```
+
+The plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, send messages, or reply autonomously. Keep every real account file outside the checkout.
+
 ## Before you start
 
 1. Use an existing receiver and pinned allowlist. See the [runbook](../docs/RUNBOOK.md).

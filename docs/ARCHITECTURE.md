@@ -54,7 +54,7 @@ This design prioritizes preserving review state and refusing uncertain actions o
 
 ## Read-only WhatsApp MCP plugin (Codex + Claude Code)
 
-The private checkout packages one stdio MCP server, `whatsapp-read`, for both hosts. It exposes `search` and `catch_up`. Each tool call requires valid local configuration, the pinned allowlist, and an available store.
+The repository packages one stdio MCP server, `whatsapp-read`, for both hosts. It exposes `search` and `catch_up`. Each tool call requires valid local configuration, the pinned allowlist, and an available store.
 
 ```
 Codex / Claude Code (host)
