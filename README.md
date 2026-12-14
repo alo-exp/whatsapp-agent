@@ -8,7 +8,7 @@
 | --- | --- |
 | Find a phrase in a recent conversation | `search` in Codex or Claude Code |
 | Catch up on an approved chat | `catch_up` in either host |
-| Review older messages retained locally | [Wand archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) |
+| Review older messages retained locally | [Wand archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) from the current source checkout; not included in the v0.2.0 marketplace release |
 | Review incoming messages in batches | [Local monitor](docs/REFERENCE.md), with one designated reviewer |
 
 **The standard plugin is read-only.** It does not pair devices, send or reply to messages, schedule alerts, or change the collector’s cursor. Sending is a separate operator-approved workflow, not an MCP tool.
