@@ -1,0 +1,167 @@
+"""Wand's explicitly scoped local archive reader. Not an MCP tool."""
+import argparse
+from contextlib import contextmanager
+import datetime
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from agent_config import BODY_SQL, EXCLUSIONS_SQL, load_config, load_scope
+from whatsapp_read import _Fail, _check_private_dir, _check_private_file
+
+MAX_WINDOW = 31 * 86400
+MAX_UNIX = 253402300799
+TEXT_CHUNK = 8192
+MAX_PAGE = 30
+
+
+class ArchiveError(Exception):
+    pass
+
+
+def selector(args, names):
+    if args.jid is not None:
+        if args.jid in names:
+            return args.jid
+        raise ArchiveError("unknown_approved_chat")
+    term = args.chat.casefold()
+    matches = [jid for jid, name in names.items() if name.casefold() == term]
+    if len(matches) != 1:
+        raise ArchiveError("ambiguous_approved_chat" if matches else "unknown_approved_chat")
+    return matches[0]
+
+
+@contextmanager
+def database(settings):
+    store = settings.store
+    db = store / "wacli.db"
+    _check_private_dir(store, "Snapshot unavailable.")
+    _check_private_file(db)
+    with db.open("rb") as stream:
+        header = stream.read(20)
+    if len(header) < 20 or not header.startswith(b"SQLite format 3\0"):
+        raise ArchiveError("snapshot_unavailable")
+    if 2 in header[18:20]:
+        for suffix in ("-wal", "-shm"):
+            _check_private_file(db.with_name(db.name + suffix))
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro&readonly_shm=1", uri=True,
+                           isolation_level=None, timeout=2)
+    try:
+        deadline = time.monotonic() + 8
+        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()
+
+
+def timed(row, name):
+    rid, mid, ts, from_me, sender, sender_jid, excerpt, full_len = row
+    return {
+        "rowid": rid, "msg_id": mid, "sent_ts": ts,
+        "sent_at_utc": datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(),
+        "from_me": bool(from_me), "sender_name": (sender or "")[:256], "chat_name": name,
+        "sender_jid": (sender_jid or "")[:128],
+        "text": excerpt, "text_truncated": full_len > len(excerpt),
+    }
+
+
+def archive(args):
+    if args.command == "read" and not (
+        0 <= args.start < args.end <= MAX_UNIX
+        and args.end - args.start <= MAX_WINDOW
+        and 1 <= args.limit <= MAX_PAGE
+        and 0 <= args.after_rowid <= args.through_rowid < 2**63
+    ):
+        raise ArchiveError("invalid_window_or_bounds")
+    if args.command == "message" and not (
+        0 < args.rowid <= args.through_rowid < 2**63 and 0 <= args.offset < 2**31
+    ):
+        raise ArchiveError("invalid_row_or_offset")
+    cfg = os.environ.get("WHATSAPP_AGENT_CONFIG", "")
+    if not os.path.isabs(cfg):
+        raise ArchiveError("snapshot_or_scope_unavailable")
+    _check_private_file(cfg)
+    settings = load_config(cfg)
+    _check_private_file(settings.allowlist)
+    if settings.allowlist.stat().st_size > 1024 * 1024:
+        raise ArchiveError("snapshot_or_scope_unavailable")
+    names = {item["jid"]: item["name"] for item in load_scope(settings)}
+    jid = selector(args, names)
+    name = names[jid]
+    where = "chat_jid=? AND " + EXCLUSIONS_SQL
+    # Bound to supported valid timestamps. Don't infer what wasn't stored.
+    where += " AND typeof(ts)='integer' AND ts BETWEEN 0 AND " + str(MAX_UNIX)
+    meta = {"source": "stored_snapshot_only", "chat_name": name}
+    with database(settings) as conn:
+        if args.command == "coverage":
+            first, last, cap, count = conn.execute(
+                "SELECT min(ts),max(ts),coalesce(max(rowid),0),count(*) FROM messages WHERE " + where,
+                (jid,)).fetchone()
+            return {**meta, "earliest_ts": first, "latest_ts": last,
+                    "snapshot_rowid": cap, "stored_count": count}
+        if args.command == "message":
+            row = conn.execute(
+                "SELECT msg_id,substr(" + BODY_SQL + ",?,?),length(" + BODY_SQL
+                + ") FROM messages WHERE " + where + " AND rowid=? AND rowid<=?",
+                (args.offset + 1, TEXT_CHUNK, jid, args.rowid, args.through_rowid)).fetchone()
+            if row is None:
+                raise ArchiveError("message_not_available_in_approved_chat")
+            mid, body, size = row
+            nx = args.offset + len(body)
+            return {**meta, "msg_id": mid, "rowid": args.rowid, "text": body,
+                    "text_truncated": nx < size, "next_offset": nx if nx < size else None}
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        sender_id = "sender_jid" if "sender_jid" in columns else "NULL"
+        rows = conn.execute(
+            "SELECT rowid,msg_id,ts,from_me,sender_name," + sender_id + ",substr(" + BODY_SQL
+            + ",1,?),length(" + BODY_SQL + ") FROM messages WHERE " + where
+            + " AND ts>=? AND ts<? AND rowid>? AND rowid<=? ORDER BY rowid ASC LIMIT ?",
+            (TEXT_CHUNK, jid, args.start, args.end, args.after_rowid,
+             args.through_rowid, args.limit + 1)).fetchall()
+        page = [timed(row, name) for row in rows[:args.limit]]
+        return {**meta, "start_ts_inclusive": args.start, "end_ts_exclusive": args.end,
+                "snapshot_rowid": args.through_rowid, "messages": page,
+                "next_after_rowid": page[-1]["rowid"] if len(rows) > args.limit else None}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in ("coverage", "read", "message"):
+        p = sub.add_parser(command)
+        choose = p.add_mutually_exclusive_group(required=True)
+        choose.add_argument("--chat", help="Exact approved display name, case insensitive")
+        choose.add_argument("--jid", help="Exact approved JID, only for operator-verified aliases")
+        if command != "coverage":
+            p.add_argument("--through-rowid", type=int, required=True, help="Use the value from coverage")
+        if command == "read":
+            p.add_argument("--start", type=int, required=True, help="Inclusive UNIX seconds")
+            p.add_argument("--end", type=int, required=True, help="Exclusive UNIX seconds; max 31 days")
+            p.add_argument("--after-rowid", type=int, default=0)
+            p.add_argument("--limit", type=int, default=12)
+        if command == "message":
+            p.add_argument("--rowid", type=int, required=True)
+            p.add_argument("--offset", type=int, default=0)
+    args = parser.parse_args()
+    try:
+        out = archive(args)
+    except ArchiveError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    except (_Fail, sqlite3.Error, ValueError, OSError, OverflowError):
+        print(json.dumps({"error": "snapshot_or_scope_unavailable"}))
+        return 2
+    print(json.dumps(out, ensure_ascii=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
