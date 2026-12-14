@@ -10,6 +10,7 @@ import sqlite3
 import re
 import stat
 import uuid
+import unicodedata
 import sys
 import time
 
@@ -40,12 +41,23 @@ def selector(args, names):
     return matches[0]
 
 
+def store_identity(info):
+    birth = getattr(info, "st_birthtime_ns", getattr(info, "st_birthtime", None))
+    generation = getattr(info, "st_gen", None)
+    # Never use ctime/mtime: appending to the same store is expected.
+    raw = repr((info.st_dev, info.st_ino, birth, generation)).encode("ascii")
+    return hashlib.sha256(b"wand-archive-store-v1:" + raw).hexdigest()
+
+
 @contextmanager
-def database(settings):
+def database(settings, *, expected=None):
     store = settings.store
     db = store / "wacli.db"
     _check_private_dir(store, "Snapshot unavailable.")
     _check_private_file(db)
+    token = store_identity(db.lstat())
+    if expected is not None and expected != token:
+        raise ArchiveError("store_identity_mismatch")
     with db.open("rb") as stream:
         header = stream.read(20)
     if len(header) < 20 or not header.startswith(b"SQLite format 3\0"):
@@ -61,19 +73,38 @@ def database(settings):
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("BEGIN")
-        yield conn
+        if store_identity(db.lstat()) != token:
+            raise ArchiveError("store_identity_mismatch")
+        yield conn, token
+        if store_identity(db.lstat()) != token:
+            raise ArchiveError("store_identity_mismatch")
     finally:
         conn.close()
 
 
+def identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) else None
+
+
+def safe_label(value, limit):
+    if not isinstance(value, str):
+        return None
+    result = "".join(ch for ch in value if not unicodedata.category(ch).startswith("C") or ch == "\u200d")
+    return result[:limit] or None
+
+
 def timed(row, name):
-    rid, mid, ts, from_me, sender, sender_jid, quoted_msg_id, excerpt, full_len = row
+    (rid, mid, ts, from_me, sender, sender_jid, quote_id, reaction_id,
+     emoji, media_type, filename, excerpt, full_len) = row
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1] if isinstance(filename, str) else None
     return {
         "rowid": rid, "msg_id": mid, "sent_ts": ts,
         "sent_at_utc": datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat(),
         "from_me": bool(from_me), "sender_name": (sender or "")[:256], "chat_name": name,
         "sender_jid": (sender_jid or "")[:128],
-        "quoted_msg_id": quoted_msg_id if isinstance(quoted_msg_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", quoted_msg_id) else None,
+        "quoted_msg_id": identifier(quote_id),
+        "reaction_to_id": identifier(reaction_id), "reaction_emoji": safe_label(emoji, 32),
+        "media_type": identifier(media_type), "filename": safe_label(basename, 160),
         "text": excerpt, "text_truncated": full_len > len(excerpt),
     }
 
@@ -91,7 +122,7 @@ def exact_group(args, settings):
     if (not wanted.strip() or len(wanted) > 256 or len(args.confirm_chat) > 256
             or wanted != args.confirm_chat.casefold()):
         raise ArchiveError("exact_confirmation_required")
-    with database(settings) as conn:
+    with database(settings) as (conn, _):
         # Matches full Unicode names, only in chat metadata and only for groups.
         conn.create_function("matches_label", 1, lambda label: int(
             isinstance(label, str) and len(label) <= 256 and label.casefold() == wanted))
@@ -183,13 +214,13 @@ def archive(args):
     # Bound to supported valid timestamps. Don't infer what wasn't stored.
     where += " AND typeof(ts)='integer' AND ts BETWEEN 0 AND " + str(MAX_UNIX)
     meta = {"source": "stored_snapshot_only", "chat_name": name}
-    with database(settings) as conn:
+    with database(settings, expected=getattr(args, "expect_store_identity", None)) as (conn, identity):
         if args.command == "coverage":
             first, last, cap, count = conn.execute(
                 "SELECT min(ts),max(ts),coalesce(max(rowid),0),count(*) FROM messages WHERE " + where,
                 (jid,)).fetchone()
             return {**meta, "earliest_ts": first, "latest_ts": last,
-                    "snapshot_rowid": cap, "stored_count": count}
+                    "snapshot_rowid": cap, "stored_count": count, "store_identity": identity}
         if args.command == "message":
             row = conn.execute(
                 "SELECT msg_id,substr(" + BODY_SQL + ",?,?),length(" + BODY_SQL
@@ -203,9 +234,16 @@ def archive(args):
                     "text_truncated": nx < size, "next_offset": nx if nx < size else None}
         columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
         sender_id = "sender_jid" if "sender_jid" in columns else "NULL"
-        quote_id = "quoted_msg_id" if "quoted_msg_id" in columns else "NULL"
+        def col(name, limit):
+            if name not in columns:
+                return "NULL"
+            return f"CASE WHEN length({name})<={limit} THEN {name} ELSE NULL END"
+
+        optional_metadata = ",".join(col(col_name, lim) for col_name, lim in (
+            ("quoted_msg_id", 129), ("reaction_to_id", 129), ("reaction_emoji", 64),
+            ("media_type", 129), ("filename", 1024)))
         rows = conn.execute(
-            "SELECT rowid,msg_id,ts,from_me,sender_name," + sender_id + "," + quote_id + ",substr(" + BODY_SQL
+            "SELECT rowid,msg_id,ts,from_me,sender_name," + sender_id + "," + optional_metadata + ",substr(" + BODY_SQL
             + ",1,?),length(" + BODY_SQL + ") FROM messages WHERE " + where
             + " AND ts>=? AND ts<? AND rowid>? AND rowid<=? ORDER BY rowid ASC LIMIT ?",
             (TEXT_CHUNK, jid, args.start, args.end, args.after_rowid,
@@ -226,6 +264,7 @@ def main():
         choose.add_argument("--jid", help="Exact approved JID, only for operator-verified aliases")
         if command != "coverage":
             p.add_argument("--through-rowid", type=int, required=True, help="Use the value from coverage")
+            p.add_argument("--expect-store-identity", help="Optional store identity from coverage")
         if command == "read":
             p.add_argument("--start", type=int, required=True, help="Inclusive UNIX seconds")
             p.add_argument("--end", type=int, required=True, help="Exclusive UNIX seconds; max 31 days")

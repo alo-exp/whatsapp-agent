@@ -144,3 +144,41 @@ class ArchiveTest(unittest.TestCase):
         code, out = self.cli("read", "--start", start, "--end", start+6, "--through-rowid", 3)
         self.assertEqual(code, 0)
         self.assertEqual(out["messages"][0]["quoted_msg_id"], "SYNTHETIC-ID")
+
+    def test_snapshot_identity_rejects_replacement(self):
+        import shutil
+        cap, cover = self.cli("coverage")
+        self.assertEqual(cap, 0)
+        token = cover["store_identity"]
+        start = self.fx.now - 4000000
+        args = ("--start", start, "--end", start+6, "--through-rowid", cover["snapshot_rowid"],
+                "--expect-store-identity", token)
+        self.assertEqual(self.cli("read", *args)[0], 0)
+        self.fx.db.rename(self.fx.db.with_name("old.db"))
+        shutil.copy2(self.fx.db.with_name("old.db"), self.fx.db)
+        before = self.fx.snapshot()
+        self.assertEqual(self.cli("read", *args), (2, {"error": "store_identity_mismatch"}))
+        self.assertEqual(self.cli("message", "--rowid", 1, "--through-rowid", cover["snapshot_rowid"],
+                                  "--expect-store-identity", token),
+                         (2, {"error": "store_identity_mismatch"}))
+        self.assertNotEqual(self.cli("coverage")[1]["store_identity"], token)
+        self.assertEqual(self.fx.snapshot(), before)
+
+    def test_reaction_and_media_metadata_do_not_open_files(self):
+        import sqlite3
+        with closing(sqlite3.connect(self.fx.db)) as db, db:
+            for column in ("reaction_to_id", "reaction_emoji", "filename"):
+                db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+            db.execute("UPDATE messages SET reaction_to_id=?,reaction_emoji=?,media_type=?,filename=? WHERE rowid=1",
+                       ("synthetic-target", "✅", "document", "/private/hidden/synthetic.txt"))
+        before = self.fx.snapshot()
+        start = self.fx.now - 4000000
+        code, out = self.cli("read", "--start", start, "--end", start+6, "--through-rowid", 3)
+        self.assertEqual(code, 0)
+        row = out["messages"][0]
+        self.assertEqual(row["reaction_to_id"], "synthetic-target")
+        self.assertEqual(row["reaction_emoji"], "✅")
+        self.assertEqual(row["media_type"], "document")
+        self.assertEqual(row["filename"], "synthetic.txt")
+        self.assertNotIn("/private/hidden", json.dumps(out))
+        self.assertEqual(self.fx.snapshot(), before)
