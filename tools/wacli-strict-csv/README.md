@@ -27,7 +27,7 @@ CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 \
 shasum -a 256 ../wacli-wand-strict-csv
 ```
 
-Require `wacli 0.20.0-wand-strict-csv.1`. Record the executable hash from this
+Require `wacli 0.20.0-wand-strict-csv.2`. Record the executable hash from this
 qualified build and supply it to Wand. Never choose a hash produced by an
 unreviewed or externally supplied executable. Neither version string nor a
 hash provided by the same untrusted party authenticates the sender. Never
@@ -55,3 +55,12 @@ whole-operation retry. The pinned SDK may retransmit the same protocol frame
 with the same ID and process retry receipts; end-to-end exactly-once delivery
 is not guaranteed. Do not retry any ambiguous operation. No live session,
 account or send is needed to run the synthetic tests.
+
+The candidate also supplies structured pre-upload phase evidence without
+recipient data or raw errors. After entering the upload/send closure it no
+longer emits a deterministic `not_uploaded` phase. The optional
+`wand-csv-preflight` command has no file or send arguments and shares the
+lock/authentication/exact mapping checks. It does contact WhatsApp and may
+refresh the paired store's identity cache; only use it through Wand's
+separately authorized operator preflight. Do not confuse it with the offline
+cached identity command. Neither is a way to reset an uncertain attempt.

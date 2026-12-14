@@ -109,6 +109,11 @@ class DeliveryTests(unittest.TestCase):
                     (store / ".send.sock").unlink()
                     call.side_effect = [version, doc, subprocess.CompletedProcess([], 1, b"private"), version, doc]
                     self.assertEqual(run(args)["status"], "uncertain")
+                    intent = next(monitor.glob("*.intent"))
+                    terminal = next(monitor.glob("*.terminal"))
+                    self.assertEqual(json.loads(intent.read_text()), {"status": "reserved"})
+                    self.assertEqual(json.loads(terminal.read_text()), {"status": "uncertain"})
+                    self.assertEqual(terminal.stat().st_mode & 0o777, 0o600)
                     with self.assertRaises(FileExistsError):
                         run(args)
                     caption.write_text("Changed but same CSV")
@@ -137,6 +142,23 @@ class DeliveryTests(unittest.TestCase):
                 call.side_effect = [version, doc, report(receipt)]
                 with patch.dict(os.environ, {"WAND_ENABLE_PRIVATE_CSV_SEND": "1"}):
                     self.assertEqual(run(args), {"status": "accepted", "message_id": "EXACT1234"})
+                preflight = root / "preflight.json"
+                preflight.write_text(json.dumps({"version": 1, "operation": "recipient-preflight",
+                                                "to": to, "lid": lid, "store": str(store.resolve()),
+                                                "sender_sha256": checksum, "expires_at": int(time.time()) + 600}))
+                preflight.chmod(0o600)
+                args.command = "preflight"
+                args.file = args.filename = args.caption_file = None
+                args.approval_file = preflight
+                before = set(monitor.iterdir())
+                call.side_effect = [version, report({"evidence": "wand-csv-phase-v1", "operation": "preflight",
+                                                      "phase": "verified_no_upload", "to": to, "lid": lid})]
+                with patch.dict(os.environ, {"WAND_ENABLE_CSV_RECIPIENT_PREFLIGHT": "1"}):
+                    self.assertEqual(run(args), {"status": "preflight_verified"})
+                invocation = call.call_args.args[0]
+                self.assertIn("wand-csv-preflight", invocation)
+                self.assertTrue({"--file", "--caption", "send"}.isdisjoint(invocation))
+                self.assertEqual(set(monitor.iterdir()), before)
 
     def test_direct_receipt_requires_complete_matching_metadata(self):
         import json
@@ -191,3 +213,32 @@ class DeliveryTests(unittest.TestCase):
                      {"store": "/other"}, {"lid": "17770000006@lid"}, {"to": "15550001002@s.whatsapp.net"}, {"digest": "b" * 64}):
             with self.subTest(edit=edit), self.assertRaises(ValueError):
                 validate_approval(json.dumps({**record, **edit}), to, lid, store, "a" * 64, now=1000)
+
+    def test_only_exact_preupload_phase_from_failed_candidate_is_trusted(self):
+        import json
+        import subprocess
+        from wand_send_csv import phase_evidence
+        evidence = {"evidence": "wand-csv-phase-v1", "operation": "send",
+                    "phase": "not_uploaded", "code": "directory_unavailable"}
+        def receipt(rc, data):
+            return subprocess.CompletedProcess([], rc, json.dumps(
+                {"success": True, "data": data, "error": None}), b"private raw error")
+        self.assertEqual(phase_evidence(receipt(1, evidence), "send"), "directory_unavailable")
+        for rc, body in ((0, evidence), (-9, evidence), (1, dict(evidence, operation="preflight")),
+                         (1, dict(evidence, phase="upload_started")), (1, dict(evidence, x="private")),
+                         (1, dict(evidence, code="raw argument"))):
+            with self.subTest(rc=rc, body=body):
+                self.assertIsNone(phase_evidence(receipt(rc, body), "send"))
+
+    def test_preflight_consent_has_no_file_or_send_permission(self):
+        import json
+        from wand_send_csv import validate_preflight_approval
+        to, lid, checksum = "15550001001@s.whatsapp.net", "17770000005@lid", "a" * 64
+        store = Path("/private/synthetic")
+        record = {"version": 1, "operation": "recipient-preflight", "to": to, "lid": lid,
+                  "store": str(store), "sender_sha256": checksum, "expires_at": 1010}
+        validate_preflight_approval(json.dumps(record), to, lid, store, checksum, now=1000)
+        for edit in ({"expires_at":1000}, {"operation":"send"}, {"sender_sha256":"b" * 64},
+                     {"to":"15550001002@s.whatsapp.net"}, {"digest":"a" * 64}):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                validate_preflight_approval(json.dumps({**record, **edit}), to, lid, store, checksum, now=1000)

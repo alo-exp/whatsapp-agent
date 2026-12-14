@@ -20,7 +20,7 @@ from agent_config import parse_config, parse_scope
 
 MAX_CSV = 1024 * 1024
 MAX_APPROVAL_SECONDS = 20 * 60
-SENDER_VERSION = b"wacli 0.20.0-wand-strict-csv.1\n"
+SENDER_VERSION = b"wacli 0.20.0-wand-strict-csv.2\n"
 MARKERS = ("PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json", ".send.sock")
 POLICY_ENV = {"WACLI_MEDIA_ROOTS", "WACLI_SYNC_MAX_MESSAGES", "WACLI_SYNC_MAX_DB_SIZE"}
 
@@ -175,6 +175,86 @@ def store_identity(store):
     return (str(store.resolve()), info.st_dev, info.st_ino, paired.st_dev, paired.st_ino)
 
 
+CHILD_PHASE_CODES = {
+    "invalid_arguments", "store_busy", "store_open_failed", "not_authenticated",
+    "self_recipient", "cached_mapping_mismatch", "connect_failed", "registration_unavailable",
+    "registration_mismatch", "directory_unavailable", "directory_mismatch",
+    "reverse_mapping_mismatch", "identity_unverified", "send_guard_failed",
+}
+
+
+def phase_evidence(process, operation):
+    if process.returncode != 1:
+        return None
+    try:
+        data = success_data(process.stdout)
+        if (set(data) == {"evidence", "operation", "phase", "code"}
+                and data["evidence"] == "wand-csv-phase-v1" and data["operation"] == operation
+                and data["phase"] == "not_uploaded" and data["code"] in CHILD_PHASE_CODES):
+            return data["code"]
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def require_private_approval(path, switch):
+    if os.environ.get(switch) != "1" or path is None or not path.is_absolute():
+        raise ValueError("Explicit opt-in and a private approval file are required.")
+    if Path(__file__).resolve().parent in path.resolve().parents:
+        raise ValueError("Approval file must be outside the source directory.")
+    return read_private(path, 4096)
+
+
+def validate_preflight_approval(raw, to, lid, store, checksum, *, now):
+    data = json.loads(raw, object_pairs_hook=unique_keys)
+    keys = {"version", "operation", "to", "lid", "store", "sender_sha256", "expires_at"}
+    if (not isinstance(data, dict) or set(data) != keys or type(data["version"]) is not int
+            or data["version"] != 1 or data["operation"] != "recipient-preflight"
+            or data["to"] != to or data["lid"] != lid or data["store"] != str(store)
+            or data["sender_sha256"] != checksum or type(data["expires_at"]) is not int
+            or not (now < data["expires_at"] <= now + MAX_APPROVAL_SECONDS)):
+        raise ValueError("Invalid recipient preflight approval.")
+
+
+def verified_preflight(args, settings, identity, sender_digest, prefix, env):
+    if not valid_lid(args.lid) or any(value is not None for value in (args.file, args.filename, args.caption_file)):
+        raise ValueError("Recipient preflight does not take a file or caption.")
+    approval = require_private_approval(args.approval_file, "WAND_ENABLE_CSV_RECIPIENT_PREFLIGHT")
+    require_sender_version(str(args.sender), env)
+    gate(settings.store)
+    if store_identity(settings.store) != identity:
+        raise ValueError("The store changed during handoff.")
+    validate_preflight_approval(
+        approval, args.to, args.lid, Path(identity[0]), sender_digest, now=time.time())
+    try:
+        result = subprocess.run(prefix + ["--lock-wait", "0s", "wand-csv-preflight",
+                                          "--to", args.to, "--wand-approved-lid", args.lid],
+                                capture_output=True, env=env, stdin=subprocess.DEVNULL, timeout=30)
+        if result.returncode == 0:
+            expected = {"evidence": "wand-csv-phase-v1", "operation": "preflight",
+                        "phase": "verified_no_upload", "to": args.to, "lid": args.lid}
+            if success_data(result.stdout) == expected:
+                return {"status": "preflight_verified"}
+        if code := phase_evidence(result, "preflight"):
+            return {"status": "preflight_blocked", "code": code}
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+        pass
+    return {"status": "preflight_unverified"}
+
+
+def durable_create(path, record):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(record, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def gate(store):
     private(store.lstat(), is_dir=True)
     for name in MARKERS:
@@ -197,7 +277,7 @@ def run(args):
         raise ValueError("The strict sender must not be the receiver executable.")
     sender_digest = sender_fingerprint(args.sender, args.sender_sha256)
     binary = str(args.sender)
-    env = transport_env(settings.store, os.environ, allow_readonly=args.command != "send")
+    env = transport_env(settings.store, os.environ, allow_readonly=args.command in {"identity", "plan"})
     prefix = [binary, "--store", str(settings.store), "--json", "--timeout", "25s"]
     identity = store_identity(settings.store)
     if args.command == "identity":
@@ -208,6 +288,8 @@ def run(args):
         if identity.get("to") != args.to or identity.get("source") != "local-cache" or not valid_lid(identity.get("lid")):
             raise ValueError("Local cached identity is unavailable or unverified.")
         return {"status": "local_identity", "to": args.to, "lid": identity["lid"]}
+    if args.command == "preflight":
+        return verified_preflight(args, settings, identity, sender_digest, prefix, env)
     if not valid_lid(args.lid) or any(p is None or not p.is_absolute() for p in (args.file, args.caption_file)):
         raise ValueError("Use absolute paths and the independently approved exact LID.")
     if not isinstance(args.filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,70}\.csv", args.filename):
@@ -221,11 +303,7 @@ def run(args):
     digest = authorization(args.to, data, args.filename, caption, identity, args.lid, sender_digest)
     if args.command == "plan":
         return {"status": "dry_run", "approval": digest}
-    if os.environ.get("WAND_ENABLE_PRIVATE_CSV_SEND") != "1" or args.approval_file is None or not args.approval_file.is_absolute():
-        raise ValueError("Explicit opt-in and a private approval file are required.")
-    if Path(__file__).resolve().parent in args.approval_file.resolve().parents:
-        raise ValueError("Approval file must be outside the source directory.")
-    approval = read_private(args.approval_file, 4096)
+    approval = require_private_approval(args.approval_file, "WAND_ENABLE_PRIVATE_CSV_SEND")
     validate_approval(approval, args.to, args.lid, canonical_store, digest, now=time.time())
     require_sender_version(binary, env)
     gate(settings.store)
@@ -241,42 +319,51 @@ def run(args):
             or Path(health["store_dir"]).resolve() != settings.store.resolve()):
         raise ValueError("Authenticated unlocked store required.")
     gate(settings.store)
-    fd = os.open(journal / ("wand-csv-" + intent_id(args.to, data) + ".intent"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("reserved; do not automatically retry\n")
-        f.flush()
-        os.fsync(f.fileno())
-    directory = os.open(journal, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    attempt = "wand-csv-" + intent_id(args.to, data)
+    durable_create(journal / (attempt + ".intent"), {"status": "reserved"})
+    result = attempt_once(args, settings, identity, approval, canonical_store, digest, prefix, env, journal, data, caption)
+    terminal = {"status": result["status"]}
+    if "code" in result:
+        terminal["code"] = result["code"]
     try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-    with tempfile.TemporaryDirectory(prefix="wand-csv-", dir=journal) as scratch:
-        payload = Path(scratch) / args.filename
-        with os.fdopen(os.open(payload, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
-            f.write(data)
-        gate(settings.store)
-        if store_identity(settings.store) != identity:
-            raise ValueError("The store changed during handoff.")
-        sender_fingerprint(args.sender, args.sender_sha256)
-        validate_approval(approval, args.to, args.lid, canonical_store, digest, now=time.time())
-        try:
+        durable_create(journal / (attempt + ".terminal"), terminal)
+    except OSError:
+        result["terminal_journal_warning"] = True
+    return result
+
+
+def attempt_once(args, settings, identity, approval, canonical_store, digest, prefix, env, journal, data, caption):
+    invoked = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="wand-csv-", dir=journal) as scratch:
+            payload = Path(scratch) / args.filename
+            with os.fdopen(os.open(payload, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+                f.write(data)
+            gate(settings.store)
+            if store_identity(settings.store) != identity:
+                raise ValueError("The store changed during handoff.")
+            sender_fingerprint(args.sender, args.sender_sha256)
+            validate_approval(approval, args.to, args.lid, canonical_store, digest, now=time.time())
+            invoked = True
             result = subprocess.run(prefix + ["--lock-wait", "0s", "send", "file",
                                     "--wand-strict-csv", "--wand-approved-lid", args.lid,
                                     "--as", "document", "--mime", "text/csv",
                                     "--to", args.to, "--filename", args.filename,
                                     "--file", str(payload), "--caption", caption],
                                     capture_output=True, env=env, stdin=subprocess.DEVNULL, timeout=30)
-            if not result.returncode:
+            if result.returncode == 0:
                 return direct_receipt(result.stdout, args.to, args.lid, args.filename)
-        except (OSError, ValueError, AttributeError, RecursionError, subprocess.SubprocessError):
-            pass
+            if code := phase_evidence(result, "send"):
+                return {"status": "not_uploaded", "code": code}
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+        if not invoked:
+            return {"status": "not_uploaded", "code": "local_gate_failed"}
     return {"status": "uncertain", "action": "Verify delivery before any new approval. Do not retry automatically."}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=("identity", "plan", "send"))
+    p.add_argument("command", choices=("identity", "preflight", "plan", "send"))
     p.add_argument("--config", required=True, type=Path)
     p.add_argument("--to", required=True)
     p.add_argument("--sender", type=Path, required=True)
@@ -292,7 +379,7 @@ def main():
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error, subprocess.SubprocessError):
         result = {"status": "blocked", "action": "Verify private inputs, authorization, singleton handoff and intent; never retry an uncertain send."}
     print(json.dumps(result))
-    return 0 if result["status"] in {"local_identity", "dry_run", "accepted"} else 2
+    return 0 if result["status"] in {"local_identity", "preflight_verified", "dry_run", "accepted"} else 2
 
 
 if __name__ == "__main__":

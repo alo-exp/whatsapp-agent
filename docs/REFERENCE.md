@@ -98,3 +98,28 @@ identifies both exact approved addresses; verify the message in the approved DM
 before claiming delivery. `local_history_warning: true` means wacli accepted
 the send but could not record it locally; it does not authorize retry.
 Unexpected receipts or errors are masked without raw stdout or stderr.
+
+**Diagnose a blocked or uncertain operation without a file.** Offline
+`identity` is unchanged. An optional separately authorized network
+`preflight` verifies the exact recipient via the same strict transport and
+exclusive store handoff. It may refresh the local identity cache but cannot
+take a file or caption, upload, send, change an intent or authorize a retry.
+Use the same config/sender/hash/PN and exact `--lid` options, no file
+parameters, `WAND_ENABLE_CSV_RECIPIENT_PREFLIGHT=1`, and a new separately
+approved private `--approval-file` outside the checkout:
+
+```json
+{"version":1,"operation":"recipient-preflight","to":"15550001001@s.whatsapp.net","lid":"17770000005@lid","store":"/private/example-store","sender_sha256":"QUALIFIED_BINARY_SHA256","expires_at":0}
+```
+
+If the pinned candidate exits before entering the upload operation, Wand can
+return `not_uploaded` and a fixed safe reason (e.g. `store_busy`,
+`registration_mismatch`, `directory_unavailable`). This requires a valid
+structured phase response from that child invocation. A timeout, lost or
+malformed phase result, or any transport failure once upload may have started
+stays `uncertain`; missing local history is not delivery proof. New reserved
+attempts retain their original intent and write a separate private terminal
+phase record with no content, recipient or raw tool output; an unavailable
+terminal record is not proof of inaction. Existing intents, including attempts
+from older versions, are not altered or overridden by diagnosis or by later
+preflight success. No automatic retry.

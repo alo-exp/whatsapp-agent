@@ -1,5 +1,5 @@
 diff --git a/cmd/wacli/root.go b/cmd/wacli/root.go
-index 98cae6b..1f09086 100644
+index 98cae6b..251880f 100644
 --- a/cmd/wacli/root.go
 +++ b/cmd/wacli/root.go
 @@ -16,7 +16,7 @@ import (
@@ -7,15 +7,16 @@ index 98cae6b..1f09086 100644
  )
  
 -const sourceVersion = "0.20.0"
-+const sourceVersion = "0.20.0-wand-strict-csv.1"
++const sourceVersion = "0.20.0-wand-strict-csv.2"
  
  var version string
  
-@@ -97,6 +97,7 @@ func execute(args []string) error {
+@@ -97,6 +97,8 @@ func execute(args []string) error {
  	rootCmd.AddCommand(newProfileCmd(&flags))
  	rootCmd.AddCommand(newDocsCmd(&flags))
  	rootCmd.AddCommand(newStoreCmd(&flags))
 +	rootCmd.AddCommand(newStrictCSVIdentityCmd(&flags))
++	rootCmd.AddCommand(newStrictCSVPreflightCmd(&flags))
  
  	rootCmd.SetArgs(args)
  	if err := rootCmd.Execute(); err != nil {
@@ -45,7 +46,7 @@ index 09e0e09..b98b4bc 100644
  	if err != nil {
  		return sendFileOutcome{}, err
 diff --git a/cmd/wacli/send_file_cmd.go b/cmd/wacli/send_file_cmd.go
-index df5f052..cf9cea3 100644
+index df5f052..3f18f73 100644
 --- a/cmd/wacli/send_file_cmd.go
 +++ b/cmd/wacli/send_file_cmd.go
 @@ -9,6 +9,7 @@ import (
@@ -56,7 +57,7 @@ index df5f052..cf9cea3 100644
  )
  
  func newSendFileCmd(flags *rootFlags) *cobra.Command {
-@@ -22,6 +23,8 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+@@ -22,12 +23,21 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
  	var replyTo string
  	var replyToSender string
  	var ptt bool
@@ -65,7 +66,21 @@ index df5f052..cf9cea3 100644
  	postSendWait := postSendRetryReceiptWait
  
  	cmd := &cobra.Command{
-@@ -35,6 +38,31 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+ 		Use:   "file",
+ 		Short: "Send a file (image/video/audio/document)",
+-		RunE: func(cmd *cobra.Command, args []string) error {
++		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
++			phase := "invalid_arguments"
++			beforeUpload := strictCSV
++			defer func() {
++				if retErr != nil && beforeUpload && flags.asJSON {
++					strictCSVPreUploadPhase("send", phase)
++				}
++			}()
+ 			if to == "" || filePath == "" {
+ 				return fmt.Errorf("--to and --file are required")
+ 			}
+@@ -35,6 +45,31 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
  			if err != nil {
  				return err
  			}
@@ -97,48 +112,51 @@ index df5f052..cf9cea3 100644
  			if err := flags.requireWritable(); err != nil {
  				return err
  			}
-@@ -47,6 +75,9 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+@@ -47,6 +82,10 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
  
  			a, lk, err := newApp(ctx, flags, true, false)
  			if err != nil {
 +				if strictCSV {
++					phase = strictCSVOpenPhase(err)
 +					return err
 +				}
  				delegateFile := filePath
  				if abs, absErr := filepath.Abs(filePath); absErr == nil {
  					delegateFile = abs
-@@ -79,19 +110,35 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
- 				return err
+@@ -75,23 +114,30 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
  			}
+ 			defer closeApp(a, lk)
  
+-			if err := a.EnsureAuthed(ctx); err != nil {
+-				return err
+-			}
+-
 -			toJID, err := resolveRecipient(a, to, recipientOptions{pick: pick, asJSON: flags.asJSON})
 -			if err != nil {
 -				return err
-+			if !strictCSV {
+-			}
+-			if err := a.Connect(ctx, false, nil); err != nil {
+-				return err
++			if strictCSV {
++				phase, err = checkStrictCSVSession(ctx, a, toJID, routeJID)
++				if err != nil {
++					return err
++				}
++			} else {
++				if err := a.EnsureAuthed(ctx); err != nil {
++					return err
++				}
 +				toJID, err = resolveRecipient(a, to, recipientOptions{pick: pick, asJSON: flags.asJSON})
 +				if err != nil {
 +					return err
 +				}
-+			} else if toJID.String() == a.WA().LinkedJID() || routeJID.String() == a.WA().LinkedLID() {
-+				return fmt.Errorf("strict CSV refuses the paired account as recipient")
-+			}
-+			if strictCSV {
-+				cached, err := cachedStrictCSVLID(ctx, a.StoreDir(), toJID)
-+				if err != nil || cached != routeJID {
-+					return fmt.Errorf("strict CSV approved LID does not match the paired store")
-+				}
- 			}
- 			if err := a.Connect(ctx, false, nil); err != nil {
- 				return err
- 			}
--			toJID = warmupRecipient(ctx, a.WA(), toJID, os.Stderr)
-+			if strictCSV {
-+				if err := requireStrictCSVRecipient(ctx, a.WA(), toJID, routeJID); err != nil {
++				if err := a.Connect(ctx, false, nil); err != nil {
 +					return err
 +				}
-+			} else {
 +				toJID = warmupRecipient(ctx, a.WA(), toJID, os.Stderr)
-+			}
+ 			}
+-			toJID = warmupRecipient(ctx, a.WA(), toJID, os.Stderr)
++			phase = "send_guard_failed"
  			if err := warnRapidSendIfNeeded(a.StoreDir(), time.Now().UTC(), os.Stderr); err != nil {
  				return err
  			}
@@ -148,7 +166,7 @@ index df5f052..cf9cea3 100644
  				return sendFile(ctx, a, toJID, filePath, sendFileOptions{
  					filename:      filename,
  					caption:       caption,
-@@ -100,8 +147,15 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
+@@ -100,8 +146,16 @@ func newSendFileCmd(flags *rootFlags) *cobra.Command {
  					replyTo:       replyTo,
  					replyToSender: replyToSender,
  					ptt:           ptt,
@@ -158,6 +176,7 @@ index df5f052..cf9cea3 100644
 +			}
 +			var res sendFileOutcome
 +			if strictCSV {
++				beforeUpload = false
 +				res, err = runStrictCSVSend(ctx, op)
 +			} else {
 +				res, err = runSendOperation(ctx, reconnectForSend(a), op)
@@ -194,20 +213,23 @@ index df5f052..cf9cea3 100644
  	cmd.Flags().StringVar(&filePath, "file", "", "path to file")
 diff --git a/cmd/wacli/send_file_strict.go b/cmd/wacli/send_file_strict.go
 new file mode 100644
-index 0000000..f22cc58
+index 0000000..81acd1a
 --- /dev/null
 +++ b/cmd/wacli/send_file_strict.go
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,234 @@
 +package main
 +
 +import (
 +	"context"
 +	"database/sql"
++	"errors"
 +	"fmt"
 +	"os"
 +	"path/filepath"
 +	"regexp"
 +
++	"github.com/openclaw/wacli/internal/app"
++	"github.com/openclaw/wacli/internal/lock"
 +	"github.com/openclaw/wacli/internal/out"
 +	"github.com/spf13/cobra"
 +	"go.mau.fi/whatsmeow/types"
@@ -230,20 +252,30 @@ index 0000000..f22cc58
 +	ResolveLIDToPN(context.Context, types.JID) types.JID
 +}
 +
++type identityPhase string
++
++func (phase identityPhase) Error() string { return "strict CSV recipient verification failed" }
++
 +func requireStrictCSVRecipient(ctx context.Context, wa strictCSVIdentity, pn, lid types.JID) error {
 +	registrations, err := wa.IsOnWhatsApp(ctx, []string{"+" + pn.User})
 +	if err != nil || len(registrations) != 1 || !registrations[0].IsIn {
-+		return fmt.Errorf("strict CSV could not confirm the exact approved phone JID")
++		return identityPhase("registration_unavailable")
 +	}
 +	reg := registrations[0]
 +	pnReply := reg.JID == pn && (reg.PhoneNumber.IsEmpty() || reg.PhoneNumber == pn)
 +	lidReply := reg.JID == lid && reg.PhoneNumber == pn
 +	if !pnReply && !lidReply {
-+		return fmt.Errorf("strict CSV registration does not confirm the approved identity")
++		return identityPhase("registration_mismatch")
 +	}
 +	info, err := wa.GetUserInfo(ctx, []types.JID{pn})
-+	if err != nil || len(info) != 1 || info[pn].LID != lid || wa.ResolveLIDToPN(ctx, lid) != pn {
-+		return fmt.Errorf("strict CSV could not confirm the exact approved bidirectional identity")
++	if err != nil || len(info) != 1 {
++		return identityPhase("directory_unavailable")
++	}
++	if info[pn].LID != lid {
++		return identityPhase("directory_mismatch")
++	}
++	if wa.ResolveLIDToPN(ctx, lid) != pn {
++		return identityPhase("reverse_mapping_mismatch")
 +	}
 +	return nil
 +}
@@ -322,12 +354,109 @@ index 0000000..f22cc58
 +	cmd.Flags().StringVar(&to, "to", "", "exact personal phone JID")
 +	return cmd
 +}
++
++func strictCSVPreUploadPhase(command, code string) {
++	// No command arguments, directory data, underlying error text or identifiers.
++	_ = out.WriteJSON(os.Stdout, map[string]string{
++		"evidence": "wand-csv-phase-v1", "operation": command, "phase": "not_uploaded", "code": code,
++	})
++}
++
++func strictCSVOpenPhase(err error) string {
++	if lock.IsLocked(err) {
++		return "store_busy"
++	}
++	return "store_open_failed"
++}
++
++func checkStrictCSVSession(ctx context.Context, a *app.App, pn, lid types.JID) (string, error) {
++	if err := a.EnsureAuthed(ctx); err != nil {
++		return "not_authenticated", err
++	}
++	if pn.String() == a.WA().LinkedJID() || lid.String() == a.WA().LinkedLID() {
++		return "self_recipient", fmt.Errorf("strict CSV refuses the paired account as recipient")
++	}
++	cached, err := cachedStrictCSVLID(ctx, a.StoreDir(), pn)
++	if err != nil || cached != lid {
++		return "cached_mapping_mismatch", fmt.Errorf("strict CSV approved LID does not match the paired store")
++	}
++	if err := a.Connect(ctx, false, nil); err != nil {
++		return "connect_failed", err
++	}
++	if err := requireStrictCSVRecipient(ctx, a.WA(), pn, lid); err != nil {
++		var code identityPhase
++		if errors.As(err, &code) {
++			return string(code), err
++		}
++		return "identity_unverified", err
++	}
++	return "", nil
++}
++
++func newStrictCSVPreflightCmd(flags *rootFlags) *cobra.Command {
++	var to, expectedLID string
++	cmd := &cobra.Command{
++		Use:   "wand-csv-preflight",
++		Short: "Verify an exact paired recipient with WhatsApp, without any file or send",
++		Args:  cobra.NoArgs,
++		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
++			phase := "invalid_arguments"
++			defer func() {
++				if retErr != nil && flags.asJSON {
++					strictCSVPreUploadPhase("preflight", phase)
++				}
++			}()
++			if !flags.asJSON || flags.lockWait != 0 {
++				return fmt.Errorf("strict recipient preflight requires JSON and no lock wait")
++			}
++			if err := flags.requireWritable(); err != nil {
++				return err
++			}
++			storeDir, err := strictCSVStore(flags)
++			if err != nil {
++				return err
++			}
++			for _, name := range []string{"session.db", "wacli.db"} {
++				if _, err := strictCSVStoreFile(storeDir, name); err != nil {
++					return err
++				}
++			}
++			pn, err := exactCSVJID(to, strictPN)
++			if err != nil {
++				return err
++			}
++			lid, err := exactCSVJID(expectedLID, strictLID)
++			if err != nil {
++				return err
++			}
++			ctx, cancel := withTimeout(context.Background(), flags)
++			defer cancel()
++			a, lk, err := newApp(ctx, flags, true, false)
++			if err != nil {
++				phase = strictCSVOpenPhase(err)
++				return err
++			}
++			defer closeApp(a, lk)
++			phase, err = checkStrictCSVSession(ctx, a, pn, lid)
++			if err != nil {
++				return err
++			}
++			return out.WriteJSON(os.Stdout, map[string]string{
++				"evidence": "wand-csv-phase-v1", "operation": "preflight", "phase": "verified_no_upload",
++				"to": pn.String(), "lid": lid.String(),
++			})
++		},
++	}
++	cmd.Flags().StringVar(&to, "to", "", "exact approved phone JID")
++	cmd.Flags().StringVar(&expectedLID, "wand-approved-lid", "", "exact approved LID")
++	return cmd
++}
 diff --git a/cmd/wacli/send_file_strict_test.go b/cmd/wacli/send_file_strict_test.go
 new file mode 100644
-index 0000000..e072ba7
+index 0000000..88da69f
 --- /dev/null
 +++ b/cmd/wacli/send_file_strict_test.go
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,164 @@
 +package main
 +
 +import (
@@ -427,13 +556,25 @@ index 0000000..e072ba7
 +		return sendDelegateResponse{OK: true, Sent: true}
 +	})
 +	defer server.stop()
-+	_, stderr, err := runPresenceDelegateHelper(t, []string{
++	stdout, stderr, err := runPresenceDelegateHelper(t, []string{
 +		"--store", storeDir, "--json", "--timeout", "750ms", "--lock-wait", "0s",
 +		"send", "file", "--wand-strict-csv", "--wand-approved-lid", "17770000005@lid", "--to", "15550001001@s.whatsapp.net",
 +		"--file", "unused.csv", "--filename", "unused.csv", "--mime", "text/csv", "--as", "document",
 +	})
 +	if err == nil || !strings.Contains(stderr, "store is locked") {
 +		t.Fatalf("expected lock refusal, got %v stderr=%s", err, stderr)
++	}
++	if !strings.Contains(stdout, `"phase":"not_uploaded"`) || !strings.Contains(stdout, `"code":"store_busy"`) ||
++		strings.Contains(stdout, "15550001001") || strings.Contains(stdout, "unused.csv") {
++		t.Fatalf("strict lock failure was not sanitized: %s", stdout)
++	}
++	preflight, _, err := runPresenceDelegateHelper(t, []string{
++		"--store", storeDir, "--json", "--timeout", "750ms", "--lock-wait", "0s",
++		"wand-csv-preflight", "--wand-approved-lid", "17770000005@lid", "--to", "15550001001@s.whatsapp.net",
++	})
++	if err == nil || !strings.Contains(preflight, `"operation":"preflight"`) ||
++		!strings.Contains(preflight, `"code":"store_busy"`) {
++		t.Fatalf("strict preflight did not report lock without opening: %v %s", err, preflight)
 +	}
 +	select {
 +	case <-server.requests:
@@ -467,5 +608,16 @@ index 0000000..e072ba7
 +		if _, err := db.Exec("DELETE FROM whatsmeow_lid_map WHERE rowid > 1"); err != nil {
 +			t.Fatal(err)
 +		}
++	}
++}
++
++func TestStrictCSVPreflightCannotAcceptAttachment(t *testing.T) {
++	skipPresenceDelegateSocketTestOnUnsupportedOS(t)
++	stdout, _, err := runPresenceDelegateHelper(t, []string{
++		"--json", "--store", "/invalid-store-no-file",
++		"wand-csv-preflight", "--file", "must-not-open.csv",
++	})
++	if err == nil || strings.Contains(stdout, "verified_no_upload") {
++		t.Fatal("preflight accepted a file parameter")
 +	}
 +}

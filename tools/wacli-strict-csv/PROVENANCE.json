@@ -9,7 +9,7 @@
     "cmd/wacli/send_file.go": "a5fc199854970c5a257f3827f57e721aa4a8f93f90008881706a01a6a877e19b",
     "cmd/wacli/send_file_cmd.go": "64e6b08bfa466d1fc89706c2703d01fe4fb66c48bb35eed09ce95604cb93de88"
   },
-  "patch_sha256": "7312801b8f5837c0dd8633675d62a9939b47bde0d3543fc557bb19419af03262",
-  "source_version": "0.20.0-wand-strict-csv.1",
+  "patch_sha256": "955aaad61a6b45762ae60b454d5c45bc71f5b6642d8ab5ca3463a4ea2efe75d2",
+  "source_version": "0.20.0-wand-strict-csv.2",
   "dependency": "go.mau.fi/whatsmeow@v0.0.0-20260921121126-35ae40906e74"
 }

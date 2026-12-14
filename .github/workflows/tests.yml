@@ -92,4 +92,4 @@ jobs:
           go test ./cmd/wacli ./internal/wa
           go test -tags sqlite_fts5 ./cmd/wacli ./internal/wa
           CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 -o "$RUNNER_TEMP/wacli-wand-strict-csv" ./cmd/wacli
-          test "$("$RUNNER_TEMP/wacli-wand-strict-csv" --version)" = "wacli 0.20.0-wand-strict-csv.1"
+          test "$("$RUNNER_TEMP/wacli-wand-strict-csv" --version)" = "wacli 0.20.0-wand-strict-csv.2"
