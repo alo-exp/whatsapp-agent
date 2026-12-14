@@ -1,0 +1,7 @@
+# Changelog
+
+## 0.2.0
+
+- Add guided configuration for an existing private receiver store and approved allowlist. Validate the snapshot schema without reading messages and never overwrite an existing config.
+- Add local doctor and a user-invoked skill for Claude Code and Codex. Diagnostics are read-only by default. Explicit repair creates only a missing default monitoring directory for an otherwise verified setup.
+- Keep the `whatsapp-read` plugin ID and the read-only MCP surface unchanged.

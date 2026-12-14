@@ -2,7 +2,7 @@
 import json, unittest
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent.parent
-SERVER="whatsapp-read"; ENTRY="whatsapp_read.py"; VERSION="0.1.0"
+SERVER="whatsapp-read"; ENTRY="whatsapp_read.py"; VERSION="0.2.0"
 def load(rel): return json.loads((ROOT/rel).read_text(encoding="utf-8"))
 def server_def(cfg,name=SERVER):
     s=cfg.get("mcpServers"); assert isinstance(s,dict) and name in s, "missing "+name; return s[name]
@@ -31,7 +31,7 @@ class PluginPackagingTests(unittest.TestCase):
         e=load(".claude-plugin/marketplace.json")["plugins"][0]
         self.assertEqual((e["name"],e["source"],e["version"]),(SERVER,"./",VERSION))
         e=load(".agents/plugins/marketplace.json")["plugins"][0]
-        self.assertEqual(e["name"],SERVER); self.assertEqual(e["source"],{"source":"local","path":"./"})
+        self.assertEqual((e["name"],e["version"]),(SERVER,VERSION)); self.assertEqual(e["source"],{"source":"local","path":"./"})
     def test_no_write_or_network_surface(self):
         for rel in (".claude-plugin/plugin.json",".codex-plugin/plugin.json",".codex-plugin/mcp.json",".claude-plugin/marketplace.json",".agents/plugins/marketplace.json"):
             t=(ROOT/rel).read_text(encoding="utf-8").lower()

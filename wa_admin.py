@@ -19,6 +19,10 @@ MARKERS = ("PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json")
 MONITOR = "monitoring-private"
 
 
+class SetupAction(Exception):
+    """An actionable setup error without private data."""
+
+
 def private(path, kind):
     info = path.lstat()
     if (not kind(info.st_mode) or info.st_uid != os.getuid()
@@ -65,7 +69,10 @@ def probe_store(store):
 
 def setup(args):
     config = Path(args.config).expanduser().absolute()
-    parent = config.parent.resolve(strict=True)
+    try:
+        parent = config.parent.resolve(strict=True)
+    except FileNotFoundError:
+        raise SetupAction("Create the config parent with mkdir -m 700 <private-directory>, then rerun setup.") from None
     private(parent, stat.S_ISDIR)
     if any((p / ".git").exists() for p in [parent, *parent.parents]):
         raise ValueError("Choose a private configuration directory outside Git.")
@@ -74,7 +81,10 @@ def setup(args):
     cli = Path(args.wacli).expanduser().absolute() if args.wacli else shutil.which("wacli")
     if not cli or not Path(cli).is_file() or not os.access(cli, os.X_OK):
         raise ValueError("Supply the absolute path to an existing wacli executable.")
-    private(store, stat.S_ISDIR)
+    try:
+        probe_store(store)
+    except (OSError, ValueError, sqlite3.Error):
+        raise SetupAction("The local snapshot is missing, unreadable or incompatible. Prepare the existing private receiver store, then rerun setup.") from None
     private(scope, stat.S_ISREG)
     with scope.open("rb") as stream:
         raw = stream.read(1024 * 1024 + 1)
@@ -170,7 +180,7 @@ def doctor(args):
                     return results
             except OSError:
                 pass
-        results.append(report("monitoring", "action", "Missing monitoring directory. --fix only creates a missing default directory for a healthy snapshot without a halt."))
+        results.append(report("monitoring", "action", "Missing monitoring directory affects collector operation, not plugin snapshot reads. --fix can create only the default directory for a compatible snapshot without a halt."))
     except (OSError, ValueError):
         results.append(report("monitoring", "action", "Monitoring location is unsafe or unreadable. It was left untouched."))
     return results
@@ -191,13 +201,17 @@ def main():
         try:
             setup(args)
             return 0
+        except SetupAction as exc:
+            print(str(exc), file=sys.stderr)
         except FileExistsError:
             print("A config already exists at that location; it was not changed.", file=sys.stderr)
         except (OSError, ValueError, RuntimeError):
             print("Setup could not create a config. Use an existing owner-only directory, store, approved allowlist and executable.", file=sys.stderr)
         return 2
     results = doctor(args)
-    print(json.dumps({"checks": results, "live_receiver": "not verified"}))
+    compatible = any(x["check"] == "store" and x["status"] == "ok" for x in results)
+    print(json.dumps({"checks": results, "live_receiver": "not verified",
+                      "read_only_snapshot": "compatible" if compatible else "not verified"}))
     return 2 if any(x["status"] == "action" for x in results) else 0
 
 

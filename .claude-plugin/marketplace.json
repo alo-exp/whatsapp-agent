@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Local checkout marketplace for the read-only WhatsApp MCP plugin.",
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "plugins": [
     {
       "name": "whatsapp-read",
       "source": "./",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "Read-only search and catch-up over the approved local WhatsApp store."
     }
   ]

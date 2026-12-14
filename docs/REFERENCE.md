@@ -48,6 +48,6 @@ Do not print packet contents to shared logs. Typical metadata includes a private
 
 ### Local setup and health checks
 
-`python3 -I -B wa_admin.py setup --config PATH --store PATH --allowlist PATH [--wacli PATH]` creates but never replaces the config. It uses an existing scope, never alters it, and does not install or pair.
+`python3 -I -B wa_admin.py setup --config PATH --store PATH --allowlist PATH [--wacli PATH]` checks the existing snapshot schema and then creates but never replaces the config. It uses an existing scope, never alters it, and does not install or pair.
 
 `python3 -I -B wa_admin.py doctor [--config PATH] [--fix]` checks the local prerequisites; its JSON has sanitized check details and never includes message rows or claims live sync. Exit 0 means no check remains actionable; exit 2 means remediation is required. Only explicit `--fix` can make a change, and only to create a missing default monitoring directory after the other checks pass. See the [plugin guide](../help/PLUGINS.md) for host commands and limitations.

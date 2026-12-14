@@ -102,3 +102,25 @@ class AdminTest(unittest.TestCase):
         skill = ROOT / manifest['skills'] / 'doctor' / 'SKILL.md'
         self.assertIn('name: doctor', skill.read_text())
         self.assertIn('disable-model-invocation: true', skill.read_text())
+
+    def test_setup_refuses_unreadable_snapshot_before_creating_config(self):
+        self.db.write_bytes(b"invalid")
+        result = self.setup_cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("snapshot", result.stderr)
+        self.assertFalse(self.config.exists())
+
+    def test_setup_explains_how_to_prepare_missing_config_directory(self):
+        self.config = self.root / "new" / "agent.json"
+        result = self.setup_cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mkdir -m 700", result.stderr)
+        self.assertFalse(self.config.parent.exists())
+
+    def test_doctor_distinguishes_plugin_reads_from_collector_action(self):
+        self.assertEqual(self.setup_cli().returncode, 0)
+        code, info = self.doctor()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(info["read_only_snapshot"], "compatible")
+        check = next(c for c in info["checks"] if c["check"] == "monitoring")
+        self.assertIn("collector", check["detail"])
