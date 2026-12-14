@@ -63,7 +63,7 @@ whatsapp_read.py  (python3 -I -B <plugin-root>/whatsapp_read.py)
   |  WHATSAPP_AGENT_CONFIG -> operator-private absolute config (outside Git)
 agent_config.py + pinned allowlist -> read-only SQLite over approved chats only
   |
-existing wacli store (written only by the receiver; never by this server)
+local SQLite store used by the existing wacli receiver
 ```
 
 - Each tool call opens a read-only SQLite transaction against the local store. The receiver controls freshness. A WAL-mode read uses the receiver-created WAL and shared-memory files and fails closed if they are unavailable or lack owner-only permissions.
