@@ -1,5 +1,7 @@
 """Operator-only, opt-in delivery of an explicitly approved CSV to a pinned DM."""
 import argparse
+import csv
+import io
 import hashlib
 import hmac
 import json
@@ -10,11 +12,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_config import load_config, load_scope
+from agent_config import parse_config, parse_scope
 
 MAX_CSV = 1024 * 1024
+MAX_APPROVAL_SECONDS = 20 * 60
 MARKERS = ("PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json", ".send.sock")
 POLICY_ENV = {"WACLI_MEDIA_ROOTS", "WACLI_SYNC_MAX_MESSAGES", "WACLI_SYNC_MAX_DB_SIZE"}
 
@@ -88,6 +93,46 @@ def direct_receipt(stdout, to, filename):
     return result
 
 
+def validate_approval(raw, to, store, digest, *, now):
+    record = json.loads(raw, object_pairs_hook=unique_keys)
+    if (not isinstance(record, dict) or set(record) != {"version", "to", "store", "digest", "expires_at"}
+            or type(record["version"]) is not int or record["version"] != 1
+            or record["to"] != to or record["store"] != str(store)
+            or not isinstance(record["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", record["digest"])
+            or not hmac.compare_digest(record["digest"], digest)
+            or type(record["expires_at"]) is not int or not (now < record["expires_at"] <= now + MAX_APPROVAL_SECONDS)):
+        raise ValueError("Missing or invalid one-time approval.")
+
+
+def validate_csv(data):
+    if not data or b"\0" in data or b"\n" not in data:
+        raise ValueError("Expected a nonempty UTF-8 CSV.")
+    rows = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+    width = 0
+    for number, row in enumerate(rows, start=1):
+        if number == 1:
+            width = len(row)
+        if not 1 <= width <= 64 or len(row) != width or number > 10001:
+            raise ValueError("Unexpected CSV dimensions.")
+        for field in row:
+            if len(field) > 8192:
+                raise ValueError("CSV field exceeds size limit.")
+            for char in field:
+                if char.isspace() or unicodedata.category(char) in {"Cc", "Cf"}:
+                    continue
+                if char in "=+-@":
+                    raise ValueError("CSV contains a spreadsheet formula prefix.")
+                break
+    if not width or number < 2:
+        raise ValueError("CSV must contain a header and data.")
+
+
+def store_identity(store):
+    info = store.lstat()
+    private(info, is_dir=True)
+    return (str(store.resolve()), info.st_dev, info.st_ino)
+
+
 def gate(store):
     private(store.lstat(), is_dir=True)
     for name in MARKERS:
@@ -102,24 +147,28 @@ def run(args):
     config = Path(args.config)
     if not config.is_absolute() or any(not p.is_absolute() for p in (args.file, args.caption_file)):
         raise ValueError("Use absolute paths.")
-    read_private(config, 64 * 1024)
-    settings = load_config(config)
-    read_private(settings.allowlist, MAX_CSV)
-    if not valid_dm(args.to) or args.to not in {x["jid"] for x in load_scope(settings)}:
+    settings = parse_config(read_private(config, 64 * 1024))
+    scope = parse_scope(settings, read_private(settings.allowlist, MAX_CSV))
+    if not valid_dm(args.to) or args.to not in {x["jid"] for x in scope}:
         raise ValueError("Destination is not an approved personal DM.")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,70}\.csv", args.filename):
         raise ValueError("Unsafe CSV filename.")
     data = read_private(args.file, MAX_CSV)
-    if not data or b"\0" in data or "\n" not in data.decode("utf-8"):
-        raise ValueError("Expected a nonempty UTF-8 CSV.")
+    validate_csv(data)
     caption = read_private(args.caption_file, 1000).decode("utf-8")
     if not caption.strip() or "\0" in caption:
         raise ValueError("Invalid caption.")
-    digest = authorization(args.to, data, args.filename, caption, settings.store.resolve())
+    identity = store_identity(settings.store)
+    canonical_store = Path(identity[0])
+    digest = authorization(args.to, data, args.filename, caption, identity)
     if args.command == "plan":
         return {"status": "dry_run", "approval": digest}
-    if os.environ.get("WAND_ENABLE_PRIVATE_CSV_SEND") != "1" or not args.approve or not hmac.compare_digest(args.approve, digest):
-        raise ValueError("Explicit opt-in and matching approval are required.")
+    if os.environ.get("WAND_ENABLE_PRIVATE_CSV_SEND") != "1" or args.approval_file is None or not args.approval_file.is_absolute():
+        raise ValueError("Explicit opt-in and a private approval file are required.")
+    if Path(__file__).resolve().parent in args.approval_file.resolve().parents:
+        raise ValueError("Approval file must be outside the source directory.")
+    approval = read_private(args.approval_file, 4096)
+    validate_approval(approval, args.to, canonical_store, digest, now=time.time())
     env = transport_env(settings.store, os.environ)
     gate(settings.store)
     journal = settings.monitoring_dir
@@ -150,6 +199,9 @@ def run(args):
         with os.fdopen(os.open(payload, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
             f.write(data)
         gate(settings.store)
+        if store_identity(settings.store) != identity:
+            raise ValueError("The store changed during handoff.")
+        validate_approval(approval, args.to, canonical_store, digest, now=time.time())
         try:
             result = subprocess.run(prefix + ["--lock-wait", "0s", "send", "file",
                                     "--as", "document", "--mime", "text/csv",
@@ -171,11 +223,11 @@ def main():
     p.add_argument("--file", type=Path, required=True)
     p.add_argument("--filename", required=True)
     p.add_argument("--caption-file", type=Path, required=True)
-    p.add_argument("--approve")
+    p.add_argument("--approval-file", type=Path)
     args = p.parse_args()
     try:
         result = run(args)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, csv.Error, subprocess.SubprocessError):
         result = {"status": "blocked", "action": "Verify private inputs, authorization, singleton handoff and intent; never retry an uncertain send."}
     print(json.dumps(result))
     return 0 if result["status"] in {"dry_run", "accepted"} else 2

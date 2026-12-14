@@ -29,6 +29,7 @@ class DeliveryTests(unittest.TestCase):
         import json
         import os
         import subprocess
+        import time
         from unittest.mock import patch
         from wand_send_csv import run
         with tempfile.TemporaryDirectory() as tmp:
@@ -52,9 +53,14 @@ class DeliveryTests(unittest.TestCase):
             for file in (scope, cfg, csv, caption):
                 file.chmod(0o600)
             args = argparse.Namespace(command="plan", config=cfg, to=to, file=csv,
-                                      filename="tasks.csv", caption_file=caption, approve=None)
+                                      filename="tasks.csv", caption_file=caption, approval_file=None)
             with patch("wand_send_csv.subprocess.run") as call:
-                args.approve = run(args)["approval"]
+                digest = run(args)["approval"]
+                approval = root / "approval.json"
+                approval.write_text(json.dumps({"version": 1, "to": to, "store": str(store.resolve()),
+                                                "digest": digest, "expires_at": int(time.time()) + 600}))
+                approval.chmod(0o600)
+                args.approval_file = approval
                 call.assert_not_called()
                 args.command = "send"
                 with patch.dict(os.environ, {"WAND_ENABLE_PRIVATE_CSV_SEND": "0"}):
@@ -62,6 +68,11 @@ class DeliveryTests(unittest.TestCase):
                         run(args)
                 call.assert_not_called()
                 with patch.dict(os.environ, {"WAND_ENABLE_PRIVATE_CSV_SEND": "1"}):
+                    args.approval_file = None
+                    with self.assertRaises(ValueError):
+                        run(args)
+                    call.assert_not_called()
+                    args.approval_file = approval
                     health = {"authenticated": True, "lock_held": False, "session_revoked": False,
                               "connected": False, "store_dir": str(store)}
                     def report(payload):
@@ -112,3 +123,24 @@ class DeliveryTests(unittest.TestCase):
                          "WACLI_NEW_FLAG": ""}.items():
             with self.subTest(key=key), self.assertRaises(ValueError):
                 transport_env(store, {**env, key: val})
+
+    def test_csv_formula_guard_and_strict_shape(self):
+        from wand_send_csv import validate_csv
+        validate_csv("Name,Task\nজয়া,'=Safe text\n".encode())
+        for raw in ("Name,Task\nX,\ufeff\t=1\n", "Name,Task\nX,\u200b +1\n", "Name,Task\nX,-1\n",
+                    "Name,Task\nX,@fn\n", 'Name,Task\nX,"unterminated\n', "A,B\nC\n"):
+            import csv
+            with self.subTest(raw=raw), self.assertRaises((ValueError, csv.Error)):
+                validate_csv(raw.encode())
+
+    def test_approval_requires_separate_exact_expiring_manifest(self):
+        from wand_send_csv import validate_approval
+        import json
+        to = "15550001001@s.whatsapp.net"
+        store = Path("/synthetic/store")
+        record = {"version": 1, "to": to, "store": str(store), "digest": "a" * 64, "expires_at": 1010}
+        validate_approval(json.dumps(record), to, store, "a" * 64, now=1000)
+        for edit in ({"expires_at": 1000}, {"expires_at": 9999}, {"expires_at": True},
+                     {"store": "/other"}, {"to": "15550001002@s.whatsapp.net"}, {"digest": "b" * 64}):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                validate_approval(json.dumps({**record, **edit}), to, store, "a" * 64, now=1000)

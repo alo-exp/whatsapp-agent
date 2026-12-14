@@ -69,15 +69,30 @@ python3 -I -B wand_send_csv.py plan --config /private/config.json --to APPROVED_
   --file /private/tasks.csv --filename tasks.csv --caption-file /private/caption.txt
 ```
 
-Use private owner-only files. Re-run with `send` in place of `plan`, the
-same arguments, the explicit opt-in and `--approve` equal to the returned
-digest only after reviewing the exact payload and destination. The digest
-also binds the configured store path. The digest is a
-payload consistency check, not a substitute for approval. A durable local
-intent prevents a second submission with the same digest, including after an
-ambiguous result. Do not delete or reset the intent to retry. Wand invokes
-wacli once; underlying protocol retry behavior belongs to wacli. Verify any
-accepted message in the approved DM before claiming delivery. A response
-with `local_history_warning: true` means wacli accepted the send but could
-not record it locally; it does not authorize retry. Unexpected receipts or
-transport errors are reported without raw stdout or stderr.
+Use private owner-only files. After independently authorizing the exact
+recipient, CSV and caption, the local operator manually creates a separate
+owner-only (`0600`) approval JSON outside the checkout. Wand does not create
+it. It has exactly these keys (synthetic example; replace the digest with the
+plan's `approval` value, and use a Unix epoch integer up to 20 minutes ahead):
+
+```json
+{"version":1,"to":"15550001001@s.whatsapp.net","store":"/private/example-store","digest":"PLAN_DIGEST","expires_at":0}
+```
+
+Use the canonical store path. Re-run with `send` in place of `plan`, the
+same arguments, `--approval-file /private/approval.json` and the explicit
+opt-in. The digest binds the exact payload, recipient, display name, caption
+bytes and store directory identity. It is a consistency check, not consent.
+This trusts the local operator and is not a boundary against arbitrary code
+running as the same macOS user. The CSV must parse as bounded rectangular
+UTF-8; formula-leading fields are refused. Prefix deliberately literal
+spreadsheet-sensitive text with an apostrophe before approval.
+
+A durable local intent prevents a second submission with the same digest,
+including after an ambiguous result. Do not delete or reset the intent to
+retry. Wand invokes wacli once; its internal protocol retry behavior is
+separate. Verify any accepted message in the approved DM before claiming
+delivery. A response with `local_history_warning: true` means wacli accepted
+the send but could not record it locally; it does not authorize retry.
+Unexpected receipts or transport errors are reported without raw stdout or
+stderr.

@@ -72,8 +72,17 @@ def load_config(path=None):
                               str(Path(__file__).with_name('agent-config.json')))
     try:
         config_path = Path(path).expanduser()
-        data = json.loads(config_path.read_text(encoding='utf-8'))
+        raw = config_path.read_text(encoding='utf-8')
     except (OSError, ValueError, TypeError, RuntimeError):
+        raise ConfigError('Configuration unavailable or malformed.') from None
+    return parse_config(raw)
+
+
+def parse_config(raw):
+    """Validate a previously acquired settings snapshot without reopening it."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
         raise ConfigError('Configuration unavailable or malformed.') from None
     required = {'store', 'wacli', 'allowlist', 'allowlist_sha256',
                 'monitoring_dir', 'acknowledgment_owner'}
@@ -120,6 +129,11 @@ def load_scope(settings):
         raw = settings.allowlist.read_bytes()
     except OSError:
         raise ScopeError('Allowlist unavailable.') from None
+    return parse_scope(settings, raw)
+
+
+def parse_scope(settings, raw):
+    """Validate previously acquired pinned scope bytes without reopening them."""
     if hashlib.sha256(raw).hexdigest() != settings.allowlist_sha256:
         raise ScopeError('Pinned allowlist changed; explicit scope review required.')
     try:
