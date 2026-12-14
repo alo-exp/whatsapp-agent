@@ -1,11 +1,12 @@
 {
   "name": "whatsapp-agent-local",
   "interface": {
-    "displayName": "WhatsApp Agent (local)"
+    "displayName": "Wand (local)"
   },
   "plugins": [
     {
-      "name": "whatsapp-read",
+      "name": "wand-whatsapp-agent",
+      "version": "0.2.0",
       "source": {
         "source": "local",
         "path": "./"

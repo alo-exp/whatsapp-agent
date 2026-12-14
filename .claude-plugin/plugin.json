@@ -1,6 +1,6 @@
 {
-  "name": "whatsapp-read",
-  "version": "0.1.0",
+  "name": "wand-whatsapp-agent",
+  "version": "0.2.0",
   "author": {
     "name": "whatsapp-agent"
   },
@@ -17,5 +17,6 @@
         "WHATSAPP_AGENT_CONFIG": "${WHATSAPP_AGENT_CONFIG:-}"
       }
     }
-  }
+  },
+  "displayName": "Wand"
 }

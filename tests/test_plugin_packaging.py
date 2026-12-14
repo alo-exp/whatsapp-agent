@@ -2,7 +2,7 @@
 import json, unittest
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent.parent
-SERVER="whatsapp-read"; ENTRY="whatsapp_read.py"; VERSION="0.1.0"
+SERVER="whatsapp-read"; PLUGIN="wand-whatsapp-agent"; ENTRY="whatsapp_read.py"; VERSION="0.2.0"
 def load(rel): return json.loads((ROOT/rel).read_text(encoding="utf-8"))
 def server_def(cfg,name=SERVER):
     s=cfg.get("mcpServers"); assert isinstance(s,dict) and name in s, "missing "+name; return s[name]
@@ -18,20 +18,20 @@ class PluginPackagingTests(unittest.TestCase):
         self.assertFalse((ROOT/".mcp.json").exists(), "root .mcp.json would duplicate the inline whatsapp-read registration")
         self.assertEqual(list(load(".claude-plugin/plugin.json")["mcpServers"]), [SERVER])
     def test_claude_plugin_manifest(self):
-        m=load(".claude-plugin/plugin.json"); self.assertEqual(m["name"],SERVER); self.assertEqual(m["version"],VERSION)
+        m=load(".claude-plugin/plugin.json"); self.assertEqual(m["name"],PLUGIN); self.assertEqual(m["version"],VERSION)
         srv=m.get("mcpServers")
         srv=server_def(load(srv[2:] if srv.startswith("./") else srv)) if isinstance(srv,str) else server_def(m)
         assert_stdio(self,srv); self.assertIn("${CLAUDE_PLUGIN_ROOT}"," ".join(srv["args"]))
     def test_codex_plugin_manifest(self):
-        m=load(".codex-plugin/plugin.json"); self.assertEqual(m["name"],SERVER); self.assertEqual(m["version"],VERSION)
+        m=load(".codex-plugin/plugin.json"); self.assertEqual(m["name"],PLUGIN); self.assertEqual(m["version"],VERSION)
         ref=m["mcpServers"]; self.assertIsInstance(ref,str)
         srv=server_def(load(ref[2:] if ref.startswith("./") else ref)); assert_stdio(self,srv)
         self.assertIn(srv.get("cwd"),(".","./")); self.assertTrue(srv["args"][-1].startswith("./"))
     def test_local_marketplaces_point_at_this_checkout(self):
         e=load(".claude-plugin/marketplace.json")["plugins"][0]
-        self.assertEqual((e["name"],e["source"],e["version"]),(SERVER,"./",VERSION))
+        self.assertEqual((e["name"],e["source"],e["version"]),(PLUGIN,"./",VERSION))
         e=load(".agents/plugins/marketplace.json")["plugins"][0]
-        self.assertEqual(e["name"],SERVER); self.assertEqual(e["source"],{"source":"local","path":"./"})
+        self.assertEqual((e["name"],e["version"]),(PLUGIN,VERSION)); self.assertEqual(e["source"],{"source":"local","path":"./"})
     def test_no_write_or_network_surface(self):
         for rel in (".claude-plugin/plugin.json",".codex-plugin/plugin.json",".codex-plugin/mcp.json",".claude-plugin/marketplace.json",".agents/plugins/marketplace.json"):
             t=(ROOT/rel).read_text(encoding="utf-8").lower()

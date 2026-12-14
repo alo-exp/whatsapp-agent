@@ -1,10 +1,11 @@
 {
-  "name": "whatsapp-read",
-  "version": "0.1.0",
+  "name": "wand-whatsapp-agent",
+  "version": "0.2.0",
   "description": "Read-only search and catch-up over the approved local WhatsApp store. No sending, no network MCP, no writes.",
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
-    "displayName": "WhatsApp Read",
+    "displayName": "Wand",
     "category": "Productivity"
-  }
+  },
+  "skills": "./skills"
 }

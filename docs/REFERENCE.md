@@ -45,3 +45,9 @@ Do not print packet contents to shared logs. Typical metadata includes a private
 `python3 receiver_supervisor.py --config PATH` starts supervision; it is **not** a status command. Receiver and collector exit behavior differs: a deliberate stop or safety/config halt can produce a clean supervisor exit to avoid a restart loop. Inspect actual health and the diagnosed reason.
 
 `python3 launchagent.py --config PATH --python ABS_PYTHON --runtime ABS_SUPERVISOR --label LABEL` prints a plist for inspection. It does not install or load it. Use the [runbook](RUNBOOK.md) for approved service changes. For preview-only and opt-in send tools see [preview payload](../tools/preview-payload/README.md) and [preview sender](../tools/wacli-preview/README.md).
+
+### Local setup and health checks
+
+`python3 -I -B wa_admin.py setup --config PATH --store PATH --allowlist PATH [--wacli PATH]` checks the existing snapshot schema and then creates but never replaces the config. It uses an existing scope, never alters it, and does not install or pair.
+
+`python3 -I -B wa_admin.py doctor [--config PATH] [--fix]` checks the local prerequisites; its JSON has sanitized check details and never includes message rows or claims live sync. Exit 0 means no check remains actionable; exit 2 means remediation is required. Only explicit `--fix` can make a change, and only to create a missing default monitoring directory after the other checks pass. See the [plugin guide](../help/PLUGINS.md) for host commands and limitations.
