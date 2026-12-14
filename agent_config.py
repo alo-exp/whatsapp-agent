@@ -61,7 +61,7 @@ def _resolved(path):
         raise ConfigError('Configuration path invalid.') from None
 
 
-def load_config(path=None):
+def load_config(path=None, *, allow_archive_job=False):
     """Read explicit, environment-selected, or adjacent configuration.
 
     Relative setting paths are rejected; no store or chat scope is inferred.
@@ -78,6 +78,10 @@ def load_config(path=None):
     required = {'store', 'wacli', 'allowlist', 'allowlist_sha256',
                 'monitoring_dir', 'acknowledgment_owner'}
     optional = {'storage_limit_bytes', 'expected_groups', 'expected_direct_chats'}
+    if isinstance(data, dict) and 'archive_job_only' in data:
+        if not allow_archive_job or data['archive_job_only'] is not True:
+            raise ConfigError('Archive-job configuration cannot be used here.')
+        optional.add('archive_job_only')
     if not isinstance(data, dict) or not required <= data.keys() or data.keys() - required - optional:
         raise ConfigError('Configuration fields invalid.')
     store = _absolute(data['store'])
