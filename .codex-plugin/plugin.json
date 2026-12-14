@@ -6,5 +6,6 @@
   "interface": {
     "displayName": "WhatsApp Read",
     "category": "Productivity"
-  }
+  },
+  "skills": "./skills"
 }

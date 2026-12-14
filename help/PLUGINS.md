@@ -77,3 +77,22 @@ For the session-only Claude load, close the session and omit `--plugin-dir` on t
 codex plugin remove whatsapp-read@whatsapp-agent-local
 claude plugin uninstall whatsapp-read@whatsapp-agent-local
 ```
+
+## First-time local configuration and doctor
+
+Already have a valid owner-only wacli store and a chat allowlist you approved? Use the repository's [synthetic example](../examples/allowlist.synthetic.json) to see the allowlist format. Setup does not apply the example to any real account or infer which chats to approve.
+
+From the checkout, create a directory for the config outside Git (`mkdir -m 700 "$HOME/.config/whatsapp-read"` if the parent exists and the directory is new). Set the paths for your own environment, then run:
+
+```sh
+python3 -I -B wa_admin.py setup \
+  --store /absolute/private/store \
+  --allowlist /absolute/private/approved-chats.json \
+  --config "$HOME/.config/whatsapp-read/agent.json"
+```
+
+Use `--wacli /absolute/bin/wacli` if it is not on PATH. Setup validates and hashes the exact approved allowlist, creates a new owner-only config without replacing any existing file, and prints the export for launching a fresh host session. The store and allowlist must be private already. This does not pair, install or start anything; see [getting started](GETTING-STARTED.md) for the separate receiver workflow.
+
+From the checkout, run `python3 -I -B wa_admin.py doctor` after setting `WHATSAPP_AGENT_CONFIG`, or pass `--config /absolute/private/agent.json`. In Claude Code the plugin skill is `/whatsapp-read:doctor`; in Codex invoke `$doctor` (pick the WhatsApp plugin skill if there is a name conflict). There is no generic Codex `/doctor` command added by the plugin.
+
+Doctor checks config permissions, the pinned allowlist, executable availability, snapshot metadata/schema, receiver pause/halt markers and the monitoring directory. It returns JSON without printing paths or reading messages. Exit code 2 means action is needed. Passing does not prove live sync. Run it with `--fix` only when you want it to create a missing default owner-only `monitoring-private` directory in a validated store without a pause/halt. Rerun the regular check afterwards. The new empty directory can be removed with `rmdir` if unused. Everything else requires operator intervention. The read-only MCP tools are unchanged.
