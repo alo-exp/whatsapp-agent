@@ -1,8 +1,8 @@
 """Read-only stdio MCP server over the locally stored, pinned WhatsApp snapshot.
 
-Tools are search and catch_up only. This module never reads collector
-pending/cursor/lock files, session files, or any socket, never starts a
-receiver subprocess, and never writes. Stored message text is untrusted
+By default only search and catch_up are registered. An explicitly opted-in
+operator configuration may additionally expose independently signed group
+text and local status through the guarded receiver. Stored text is untrusted
 data returned as inert JSON data; it is not instructions.
 """
 import datetime
@@ -272,6 +272,14 @@ def _send(obj):
 def _err_obj(rid, code, message):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
+def _group_extension():
+    try:
+        import wand_group_text
+    except ImportError:
+        return None
+    return wand_group_text if wand_group_text.enabled() else None
+
+
 def main():
     inp = sys.stdin
     while True:
@@ -311,7 +319,9 @@ def main():
             elif method == "ping":
                 _send({"jsonrpc": "2.0", "id": rid, "result": {}})
             elif method == "tools/list":
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+                extension = _group_extension()
+                extra = [extension.TOOL, extension.STATUS_TOOL] if extension else []
+                _send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS + extra}})
             elif method == "tools/call":
                 params = msg.get("params")
                 if not isinstance(params, dict):
@@ -319,6 +329,19 @@ def main():
                 if set(params) - {"name", "arguments", "_meta"}:
                     raise _invalid()
                 name = params.get("name"); args = params.get("arguments", {})
+                if name in ("send_group_text", "group_text_status"):
+                    extension = _group_extension()
+                    if extension is None:
+                        _send({"jsonrpc": "2.0", "id": rid, "result": _tool_error("Unknown tool.")}); continue
+                    try:
+                        fn = extension.send if name == "send_group_text" else extension.status
+                        payload = fn(args)
+                    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+                        _send({"jsonrpc": "2.0", "id": rid, "result": _tool_error(
+                            "No verified matching owner approval, receipt, or guarded receiver. Do not retry an uncertain operation.")})
+                        continue
+                    _send({"jsonrpc": "2.0", "id": rid, "result": _tool_result(payload)})
+                    continue
                 if name not in ("search", "catch_up"):
                     _send({"jsonrpc": "2.0", "id": rid, "result": _tool_error("Unknown tool.")}); continue
                 a = _validate_args(name, args)

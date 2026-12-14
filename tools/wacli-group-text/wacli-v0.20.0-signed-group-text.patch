@@ -1,0 +1,840 @@
+diff --git a/cmd/wacli/root.go b/cmd/wacli/root.go
+index 90ad37b..1b5fbec 100644
+--- a/cmd/wacli/root.go
++++ b/cmd/wacli/root.go
+@@ -100,6 +100,7 @@ func execute(args []string) error {
+ 	rootCmd.AddCommand(newStrictCSVIdentityCmd(&flags))
+ 	rootCmd.AddCommand(newStrictCSVPreflightCmd(&flags))
+ 	rootCmd.AddCommand(newWandReceiverCSVClient(&flags))
++	rootCmd.AddCommand(newWandGroupInspectionCmd(&flags))
+ 
+ 	rootCmd.SetArgs(args)
+ 	if err := rootCmd.Execute(); err != nil {
+diff --git a/cmd/wacli/wand_group_text.go b/cmd/wacli/wand_group_text.go
+new file mode 100644
+index 0000000..f9daa73
+--- /dev/null
++++ b/cmd/wacli/wand_group_text.go
+@@ -0,0 +1,358 @@
++package main
++
++import (
++	"context"
++	"crypto/ed25519"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"time"
++	"unicode"
++	"unicode/utf8"
++
++	appPkg "github.com/openclaw/wacli/internal/app"
++	"github.com/openclaw/wacli/internal/out"
++	"github.com/spf13/cobra"
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++	"golang.org/x/text/cases"
++	"golang.org/x/text/unicode/norm"
++)
++
++const wandGroupTextMax = 4000
++
++var wandGroupJID = regexp.MustCompile(`^[0-9]{8,22}(-[0-9]{5,14})?@g\.us$`)
++var wandGroupApprovalID = regexp.MustCompile(`^[a-f0-9]{32}$`)
++var wandGroupVersion = regexp.MustCompile(`^[A-Za-z0-9+/=_:.-]{1,160}$`)
++
++type wandPinnedGroup struct {
++	JID  string `json:"jid"`
++	Name string `json:"name"`
++}
++
++type wandGroupPolicy struct {
++	ScopeSHA string            `json:"scope_sha256"`
++	Groups   []wandPinnedGroup `json:"groups"`
++}
++
++type wandTextApproval struct {
++	Version            int    `json:"version"`
++	Operation          string `json:"operation"`
++	ApprovalID         string `json:"approval_id"`
++	Store              string `json:"store"`
++	Account            string `json:"account"`
++	ScopeSHA           string `json:"scope_sha256"`
++	GroupName          string `json:"group_name"`
++	GroupJID           string `json:"group_jid"`
++	ParticipantVersion string `json:"participant_version_id"`
++	TextSHA            string `json:"text_sha256"`
++	ExpiresAt          int64  `json:"expires_at"`
++}
++
++type wandTextRequest struct {
++	Approval  []byte `json:"approval"`
++	Signature []byte `json:"signature"`
++	Text      string `json:"text"`
++}
++
++type wandTextResult struct {
++	Status          string `json:"status"`
++	Code            string `json:"code,omitempty"`
++	ID              string `json:"message_id,omitempty"`
++	ApprovalID      string `json:"approval_id,omitempty"`
++	ApprovalSHA     string `json:"approval_sha256,omitempty"`
++	TerminalWarning bool   `json:"terminal_warning,omitempty"`
++}
++
++type wandGroupReview struct {
++	Status             string `json:"status"`
++	Store              string `json:"store,omitempty"`
++	Account            string `json:"account,omitempty"`
++	ScopeSHA           string `json:"scope_sha256,omitempty"`
++	GroupName          string `json:"group_name,omitempty"`
++	GroupJID           string `json:"group_jid,omitempty"`
++	ParticipantVersion string `json:"participant_version_id,omitempty"`
++}
++
++type wandTextSender func(context.Context, wandTextApproval, string, func() error) wandTextResult
++type wandGroupInspector func(context.Context, string) wandGroupReview
++
++func wandGroupNameKey(name string) string {
++	return strings.TrimSpace(cases.Fold().String(norm.NFKC.String(name)))
++}
++
++func wandParseGroupPolicy(raw []byte) (map[string]string, string, error) {
++	var doc wandGroupPolicy
++	if wandDecodeFlat(raw, &doc) != nil || !wandOpaqueHash.MatchString(doc.ScopeSHA) || len(doc.Groups) < 1 || len(doc.Groups) > 32 {
++		return nil, "", errors.New("invalid guarded group policy")
++	}
++	groups := make(map[string]string)
++	names := make(map[string]bool)
++	peers := make(map[string]bool)
++	// Verify exact key set of each nested group, including duplicate detection.
++	var strict struct {
++		ScopeSHA string            `json:"scope_sha256"`
++		Groups   []json.RawMessage `json:"groups"`
++	}
++	if wandDecodeFlat(raw, &strict) != nil || len(strict.Groups) != len(doc.Groups) {
++		return nil, "", errors.New("ambiguous guarded group policy")
++	}
++	for i, group := range doc.Groups {
++		var verified wandPinnedGroup
++		key := wandGroupNameKey(group.Name)
++		if wandDecodeFlat(strict.Groups[i], &verified) != nil || verified != group ||
++			!wandGroupJID.MatchString(group.JID) || !utf8.ValidString(group.Name) || len(group.Name) > 160 || key == "" ||
++			names[key] || peers[group.JID] || strings.IndexFunc(group.Name, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
++			return nil, "", errors.New("ambiguous guarded group title or JID")
++		}
++		names[key], peers[group.JID] = true, true
++		groups[group.Name] = group.JID
++	}
++	return groups, doc.ScopeSHA, nil
++}
++
++func wandValidateText(cfg wandReceiverPolicy, req wandTextRequest) (wandTextApproval, error) {
++	var a wandTextApproval
++	if cfg.sendGroup == nil || len(cfg.groups) == 0 || len(cfg.publicKey) != ed25519.PublicKeySize || len(req.Approval) > 4096 ||
++		wandDecodeFlat(req.Approval, &a) != nil || len(req.Signature) != ed25519.SignatureSize ||
++		!ed25519.Verify(cfg.publicKey, req.Approval, req.Signature) {
++		return a, errors.New("approval_invalid")
++	}
++	now := time.Now()
++	due := time.Unix(a.ExpiresAt, 0)
++	if a.Version != 1 || a.Operation != "wand-owner-group-text-v1" || !wandGroupApprovalID.MatchString(a.ApprovalID) ||
++		a.Store != cfg.store || a.Account != cfg.account || a.ScopeSHA != cfg.scopeSHA || cfg.groups[a.GroupName] != a.GroupJID ||
++		!wandGroupJID.MatchString(a.GroupJID) || !wandGroupVersion.MatchString(a.ParticipantVersion) ||
++		!due.After(now) || due.After(now.Add(20*time.Minute)) || len(req.Text) > wandGroupTextMax ||
++		!utf8.ValidString(req.Text) || strings.TrimSpace(req.Text) == "" || strings.ContainsRune(req.Text, 0) ||
++		a.TextSHA != wandDigest([]byte(req.Text)) {
++		return a, errors.New("approval_scope_or_payload")
++	}
++	return a, nil
++}
++
++func wandExecuteGroupText(parent context.Context, cfg wandReceiverPolicy, req wandTextRequest) wandTextResult {
++	a, err := wandValidateText(cfg, req)
++	if err != nil {
++		out := wandTextResult{Status: "not_uploaded", Code: err.Error()}
++		// A syntactically valid ID and approval hash identify the rejected
++		// invocation without conferring permission or creating an intent.
++		if wandGroupApprovalID.MatchString(a.ApprovalID) && len(req.Approval) <= 4096 {
++			out.ApprovalID, out.ApprovalSHA = a.ApprovalID, wandDigest(req.Approval)
++		}
++		return out
++	}
++	proofHash := wandDigest(req.Approval)
++	result := func(state, code string) wandTextResult {
++		return wandTextResult{Status: state, Code: code, ApprovalID: a.ApprovalID, ApprovalSHA: proofHash}
++	}
++	if !wandGate(cfg) || parent.Err() != nil {
++		return result("not_uploaded", "local_guard")
++	}
++	// The two exclusive keys serve different purposes: replay of an exact
++	// approval ID, and replaying identical final text with a fresh approval.
++	stem := filepath.Join(cfg.dir, "wand-group-approval-"+a.ApprovalID)
++	state := filepath.Join(cfg.dir, "wand-group-payload-"+wandDigest([]byte("wand-group-text-v1\x00"+a.GroupJID+"\x00"+req.Text)))
++	reservation := map[string]string{"status": "reserved", "approval_sha256": proofHash}
++	if err := wandNewRecord(cfg, stem+".intent", reservation); err != nil {
++		if !errors.Is(err, os.ErrExist) {
++			return result("not_uploaded", "local_guard")
++		}
++		data, _, readErr := wandJournalRead(cfg, filepath.Base(stem)+".terminal", 4096)
++		var previous wandTextResult
++		if readErr == nil && wandDecodeFlat(data, &previous) == nil && previous.ApprovalID == a.ApprovalID &&
++			previous.ApprovalSHA == proofHash && (previous.Status == "accepted" || previous.Status == "not_uploaded" || previous.Status == "uncertain") {
++			return previous
++		}
++		return result("uncertain", "transport_uncertain")
++	}
++	finish := func(out wandTextResult) wandTextResult {
++		out.ApprovalID, out.ApprovalSHA = a.ApprovalID, proofHash
++		if err := wandNewRecord(cfg, stem+".terminal", out); err != nil {
++			out.TerminalWarning = true
++		}
++		return out
++	}
++	if err := wandNewRecord(cfg, state+".intent", reservation); err != nil {
++		if errors.Is(err, os.ErrExist) {
++			return finish(result("not_uploaded", "duplicate"))
++		}
++		return finish(result("not_uploaded", "local_guard"))
++	}
++	ctx, cancel := context.WithDeadline(parent, time.Unix(a.ExpiresAt, 0))
++	defer cancel()
++	started := false
++	out := cfg.sendGroup(ctx, a, req.Text, func() error {
++		if started || ctx.Err() != nil || !wandGate(cfg) {
++			return errors.New("guarded group handoff changed")
++		}
++		if err := wandNewRecord(cfg, stem+".submit-start", map[string]string{"status": "submission_may_have_started"}); err != nil {
++			return err
++		}
++		started = true
++		return nil
++	})
++	switch {
++	case started && out.Status == "accepted" && wandMessageID.MatchString(out.ID):
++	case !started && out.Status == "not_uploaded":
++	default:
++		out = result("uncertain", "transport_uncertain")
++	}
++	return finish(out)
++}
++
++type wandGroupDirectory interface {
++	GetJoinedGroups(context.Context) ([]*types.GroupInfo, error)
++	GetGroupInfo(context.Context, types.JID) (*types.GroupInfo, error)
++}
++
++func wandVerifiedGroupInfo(ctx context.Context, wa wandGroupDirectory, target types.JID, name string) (*types.GroupInfo, error) {
++	joined, err := wa.GetJoinedGroups(ctx)
++	if err != nil {
++		return nil, errors.New("joined groups unavailable")
++	}
++	exact, matching := 0, 0
++	key := wandGroupNameKey(name)
++	for _, g := range joined {
++		if g == nil {
++			continue
++		}
++		if wandGroupNameKey(g.Name) == key {
++			matching++
++		}
++		if g.JID == target && g.Name == name {
++			exact++
++		}
++	}
++	if matching != 1 || exact != 1 {
++		return nil, errors.New("group is not uniquely joined under the exact approved name")
++	}
++	info, err := wa.GetGroupInfo(ctx, target)
++	if err != nil || info == nil || info.JID != target || info.Name != name || info.Suspended ||
++		info.IsEphemeral || info.IsParent || !wandGroupVersion.MatchString(info.ParticipantVersionID) {
++		return nil, errors.New("fresh approved group metadata is not verifiable")
++	}
++	return info, nil
++}
++
++func wandVerifyJoinedGroup(ctx context.Context, wa wandGroupDirectory, target types.JID, name string) error {
++	_, err := wandVerifiedGroupInfo(ctx, wa, target, name)
++	return err
++}
++
++func wandGroupLive(a *appPkg.App, cfg wandReceiverPolicy, pacer *sendPacer) (wandTextSender, wandGroupInspector) {
++	validate := func(ctx context.Context, name string, jid string) (types.JID, *types.GroupInfo, error) {
++		to, err := exactCSVJID(jid, wandGroupJID)
++		wa := a.WA()
++		auth, ok := wa.(interface{ GuardedLoggedIn() bool })
++		if err != nil || !ok || !auth.GuardedLoggedIn() || wa.LinkedJID() != cfg.account || ctx.Err() != nil || !wandGate(cfg) {
++			return to, nil, errors.New("guarded group receiver session is not confirmed")
++		}
++		info, err := wandVerifiedGroupInfo(ctx, wa, to, name)
++		return to, info, err
++	}
++	send := func(ctx context.Context, approval wandTextApproval, text string, begin func() error) wandTextResult {
++		ctx, cancel := context.WithCancel(ctx)
++		defer cancel()
++		wa := a.WA()
++		handler := wa.AddEventHandler(func(evt any) {
++			switch event := evt.(type) {
++			case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure:
++				cancel()
++			case *events.GroupInfo:
++				if event.JID.String() == approval.GroupJID || event.Name != nil {
++					cancel()
++				}
++			}
++		})
++		defer wa.RemoveEventHandler(handler)
++		if pacer.enabled() && !pacer.wait(ctx) {
++			return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
++		}
++		to, info, err := validate(ctx, approval.GroupName, approval.GroupJID)
++		if err != nil || info.ParticipantVersionID != approval.ParticipantVersion {
++			return wandTextResult{Status: "not_uploaded", Code: "group_not_verified"}
++		}
++		// Verify membership version after pacing, and then ensure observed
++		// relevant group/connection events cannot silently dispatch the send.
++		guard, ok := wa.(interface{ GuardedLoggedIn() bool })
++		if !ok || !guard.GuardedLoggedIn() || ctx.Err() != nil || !wandGate(cfg) ||
++			warnRapidSendIfNeeded(a.StoreDir(), time.Now(), io.Discard) != nil || begin() != nil {
++			return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
++		}
++		if pacer.enabled() {
++			defer pacer.record()
++		}
++		if ctx.Err() != nil {
++			return wandTextResult{Status: "uncertain", Code: "transport_uncertain"}
++		}
++		id, err := wa.SendText(ctx, to, text)
++		if err != nil || !wandMessageID.MatchString(id) {
++			return wandTextResult{Status: "uncertain", Code: "transport_uncertain"}
++		}
++		code := ""
++		if persistOutboundText(ctx, a, to, id, text, time.Now().UTC()) != nil {
++			code = "local_history_warning"
++		}
++		return wandTextResult{Status: "accepted", Code: code, ID: id}
++	}
++	inspect := func(ctx context.Context, name string) wandGroupReview {
++		jid := cfg.groups[name]
++		if jid == "" {
++			return wandGroupReview{Status: "unverified"}
++		}
++		_, info, err := validate(ctx, name, jid)
++		if err != nil {
++			return wandGroupReview{Status: "unverified"}
++		}
++		return wandGroupReview{Status: "verified", Store: cfg.store, Account: cfg.account, ScopeSHA: cfg.scopeSHA,
++			GroupName: name, GroupJID: jid, ParticipantVersion: info.ParticipantVersionID}
++	}
++	return send, inspect
++}
++
++func newWandGroupInspectionCmd(flags *rootFlags) *cobra.Command {
++	var dir, name string
++	cmd := &cobra.Command{Use: "wand-receiver-group-inspect", Short: "Read current scoped group identity for independent consent; never send",
++		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
++			if !flags.asJSON || wandPrivateDir(dir) != nil || len(name) == 0 || len(name) > 160 {
++				return errors.New("invalid guarded group review request")
++			}
++			path := filepath.Join(dir, wandCSVSocket)
++			info, err := os.Lstat(path)
++			if err != nil || info.Mode()&os.ModeSocket == 0 || !wandOwn(info) || info.Mode().Perm() != 0600 {
++				return errors.New("verified guarded receiver unavailable")
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), wandCSVDeadline)
++			defer cancel()
++			d := net.Dialer{}
++			conn, err := d.DialContext(ctx, "unix", path)
++			if err != nil {
++				return errors.New("verified guarded receiver unavailable")
++			}
++			defer conn.Close()
++			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++			defer stop()
++			if err = json.NewEncoder(conn).Encode(map[string]string{"group_review": name}); err != nil {
++				return errors.New("group review request not verified")
++			}
++			if err = conn.(*net.UnixConn).CloseWrite(); err != nil {
++				return errors.New("group review request not verified")
++			}
++			raw, err := io.ReadAll(io.LimitReader(conn, 4097))
++			var result wandGroupReview
++			if err != nil || len(raw) > 4096 || wandDecodeFlat(raw, &result) != nil || result.Status != "verified" || result.GroupName != name ||
++				!wandGroupJID.MatchString(result.GroupJID) || !wandGroupVersion.MatchString(result.ParticipantVersion) {
++				return errors.New("group identity could not be verified")
++			}
++			return out.WriteJSON(os.Stdout, result)
++		}}
++	cmd.Flags().StringVar(&dir, "receiver-dir", "", "private guarded receiver journal")
++	cmd.Flags().StringVar(&name, "group-name", "", "one exact pinned group name")
++	return cmd
++}
+diff --git a/cmd/wacli/wand_group_text_mcp_test.go b/cmd/wacli/wand_group_text_mcp_test.go
+new file mode 100644
+index 0000000..3a33abd
+--- /dev/null
++++ b/cmd/wacli/wand_group_text_mcp_test.go
+@@ -0,0 +1,204 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++)
++
++func TestWandGroupTextThroughInstalledMCPEntryPoint(t *testing.T) {
++	project := os.Getenv("WAND_GUARDED_PYTHON_PROJECT")
++	if project == "" {
++		t.Skip("set WAND_GUARDED_PYTHON_PROJECT for actual MCP integration")
++	}
++	dir, err := os.MkdirTemp("/tmp", "wgmt")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	dir, err = filepath.EvalSymlinks(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	store := filepath.Join(dir, "store")
++	journal := filepath.Join(store, "monitor")
++	inbox := filepath.Join(dir, "approvals")
++	for _, path := range []string{store, journal, inbox} {
++		if err = os.Mkdir(path, 0700); err != nil {
++			t.Fatal(err)
++		}
++	}
++	fd, err := os.Open(journal)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer fd.Close()
++	info, err := fd.Stat()
++	if err != nil {
++		t.Fatal(err)
++	}
++	inode := info.Sys().(*syscall.Stat_t)
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	const account = "15550000001@s.whatsapp.net"
++	const group = "123456789001@g.us"
++	const name = "Synthetic Group"
++	scope := []byte(`{"entries":[{"jid":"123456789001@g.us","name":"Synthetic Group"}]}`)
++	cfg := wandReceiverPolicy{dir: journal, journal: fd, store: store, account: account, publicKey: pub,
++		groups: map[string]string{name: group}, scopeSHA: wandDigest(scope)}
++	var sends atomic.Int32
++	cfg.sendGroup = func(ctx context.Context, a wandTextApproval, txt string, start func() error) wandTextResult {
++		if a.GroupJID != group || a.ParticipantVersion != "P1" {
++			return wandTextResult{Status: "not_uploaded", Code: "group_not_verified"}
++		}
++		if err := start(); err != nil {
++			return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
++		}
++		sends.Add(1)
++		if strings.Contains(txt, "synthetic uncertain") {
++			return wandTextResult{Status: "uncertain", Code: "transport_uncertain"}
++		}
++		return wandTextResult{Status: "accepted", ID: "SYNTHETIC334"}
++	}
++	stop, err := startWandCSVReceiver(context.Background(), cfg, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stop()
++	policy, err := json.Marshal(map[string]any{"operator_public_key": hex.EncodeToString(pub),
++		"journal_directory": journal, "journal_device": int64(inode.Dev), "journal_inode": uint64(inode.Ino),
++		"account": account, "to": "", "group_text": wandGroupPolicy{ScopeSHA: cfg.scopeSHA, Groups: []wandPinnedGroup{{JID: group, Name: name}}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	write := func(path string, b []byte) {
++		t.Helper()
++		if err := os.WriteFile(path, b, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	path := filepath.Join(dir, "config.json")
++	config, err := json.Marshal(map[string]any{"store": store, "wacli": "/synthetic/receiver", "monitoring_dir": journal,
++		"allowlist": filepath.Join(dir, "scope"), "allowlist_sha256": cfg.scopeSHA, "acknowledgment_owner": "fixture",
++		"guarded_csv_receiver": map[string]string{"policy_file": filepath.Join(dir, "policy"),
++			"policy_sha256": wandDigest(policy), "receiver_sha256": strings.Repeat("a", 64), "text_approval_inbox": inbox}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	write(filepath.Join(dir, "scope"), scope)
++	write(filepath.Join(dir, "policy"), policy)
++	write(path, config)
++	sign := func(id, body, memberVersion string, correct bool) {
++		t.Helper()
++		a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ApprovalID: id, Store: store, Account: account,
++			GroupName: name, GroupJID: group, ParticipantVersion: memberVersion, ScopeSHA: cfg.scopeSHA,
++			TextSHA: wandDigest([]byte(body)), ExpiresAt: timeNowApproval()}
++		raw, err := json.Marshal(a)
++		if err != nil {
++			t.Fatal(err)
++		}
++		sig := ed25519.Sign(priv, raw)
++		if !correct {
++			sig[0] ^= 1
++		}
++		write(filepath.Join(inbox, id+".json"), raw)
++		write(filepath.Join(inbox, id+".sig"), sig)
++	}
++	successID, uncertainID, badID, staleID, newID := strings.Repeat("1", 32), strings.Repeat("2", 32),
++		strings.Repeat("3", 32), strings.Repeat("4", 32), strings.Repeat("5", 32)
++	success, uncertain := "Synthetic text\nhttps://example.org/review", "synthetic uncertain"
++	sign(successID, success, "P1", true)
++	sign(uncertainID, uncertain, "P1", true)
++	sign(badID, success, "P1", false)
++	sign(staleID, "different draft", "stale", true)
++	sign(newID, uncertain, "P1", true)
++	call := func(tool string, args map[string]string) map[string]any {
++		return map[string]any{"name": tool, "arguments": args}
++	}
++	submit := func(id, title, text string) map[string]any {
++		return call("send_group_text", map[string]string{"approval_id": id, "group_name": title, "text": text})
++	}
++	rows := []struct {
++		method string
++		params any
++	}{
++		{"tools/list", map[string]any{}},
++		{"tools/call", submit(strings.Repeat("0", 32), name, success)},
++		{"tools/call", submit(successID, "Unapproved title", success)},
++		{"tools/call", submit(successID, name, success+"!")},
++		{"tools/call", submit(badID, name, success)},
++		{"tools/call", submit(staleID, name, "different draft")},
++		{"tools/call", submit(successID, name, success)},
++		{"tools/call", call("group_text_status", map[string]string{"approval_id": successID})},
++		{"tools/call", submit(uncertainID, name, uncertain)},
++		{"tools/call", submit(uncertainID, name, uncertain)},
++		{"tools/call", submit(newID, name, uncertain)},
++	}
++	var input bytes.Buffer
++	for i, row := range rows {
++		if err = json.NewEncoder(&input).Encode(map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": row.method, "params": row.params}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	manifest, err := os.ReadFile(filepath.Join(project, ".codex-plugin", "mcp.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var m struct {
++		Servers map[string]struct {
++			Command string
++			Args    []string
++			Cwd     string
++		} `json:"mcpServers"`
++	}
++	if json.Unmarshal(manifest, &m) != nil {
++		t.Fatal("invalid shipped MCP entry")
++	}
++	entry := m.Servers["whatsapp-read"]
++	cmd := exec.Command(entry.Command, entry.Args...)
++	cmd.Dir = filepath.Join(project, entry.Cwd)
++	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "WHATSAPP_AGENT_CONFIG=" + path}
++	cmd.Stdin = &input
++	output, err := cmd.Output()
++	if err != nil {
++		t.Fatalf("actual shipped MCP command failed: %v", err)
++	}
++	lines := bytes.Split(bytes.TrimSpace(output), []byte("\n"))
++	if len(lines) != len(rows) {
++		t.Fatalf("MCP lines: %d", len(lines))
++	}
++	result := func(i int) string { return string(lines[i]) }
++	for _, tool := range []string{"search", "catch_up", "send_group_text", "group_text_status"} {
++		if !strings.Contains(result(0), tool) {
++			t.Fatalf("missing tool %s: %s", tool, result(0))
++		}
++	}
++	for i := 1; i <= 3; i++ {
++		if !strings.Contains(result(i), `"isError":true`) {
++			t.Fatalf("request %d should refuse: %s", i, result(i))
++		}
++	}
++	for i, needed := range map[int]string{4: "approval_invalid", 5: "group_not_verified", 6: "SYNTHETIC334", 7: "SYNTHETIC334", 8: "uncertain", 9: "uncertain", 10: "duplicate"} {
++		if !strings.Contains(result(i), needed) {
++			t.Fatalf("request %d lacks %s: %s", i, needed, result(i))
++		}
++	}
++	if sends.Load() != 2 {
++		t.Fatalf("transport got %d operations, want two", sends.Load())
++	}
++}
++
++func timeNowApproval() int64 { return time.Now().Add(time.Minute).Unix() }
+diff --git a/cmd/wacli/wand_group_text_test.go b/cmd/wacli/wand_group_text_test.go
+new file mode 100644
+index 0000000..4bab61c
+--- /dev/null
++++ b/cmd/wacli/wand_group_text_test.go
+@@ -0,0 +1,112 @@
++package main
++
++import (
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"go.mau.fi/whatsmeow/types"
++)
++
++type wandSyntheticDirectory struct {
++	joined []*types.GroupInfo
++	exact  *types.GroupInfo
++}
++
++func (d wandSyntheticDirectory) GetJoinedGroups(context.Context) ([]*types.GroupInfo, error) {
++	return d.joined, nil
++}
++func (d wandSyntheticDirectory) GetGroupInfo(context.Context, types.JID) (*types.GroupInfo, error) {
++	return d.exact, nil
++}
++
++func TestWandGroupTextFreshIdentityRejectsRenameAndAmbiguity(t *testing.T) {
++	target, _ := types.ParseJID("123456789001@g.us")
++	other, _ := types.ParseJID("123456789002@g.us")
++	good := &types.GroupInfo{JID: target, GroupName: types.GroupName{Name: "Synthetic Group"}, ParticipantVersionID: "SYNTHETIC_A"}
++	renamed := &types.GroupInfo{JID: target, GroupName: types.GroupName{Name: "Renamed Group"}}
++	duplicate := &types.GroupInfo{JID: other, GroupName: types.GroupName{Name: "synthetic group"}}
++	for _, fixture := range []wandSyntheticDirectory{{[]*types.GroupInfo{good, duplicate}, good}, {[]*types.GroupInfo{good}, renamed}, {nil, good}} {
++		if err := wandVerifyJoinedGroup(context.Background(), fixture, target, "Synthetic Group"); err == nil {
++			t.Fatal("ambiguous/renamed/unjoined group accepted")
++		}
++	}
++	if err := wandVerifyJoinedGroup(context.Background(), wandSyntheticDirectory{[]*types.GroupInfo{good}, good}, target, "Synthetic Group"); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestWandGroupTextSignedUncertainNeverRetries(t *testing.T) {
++	temp := t.TempDir()
++	dir, err := filepath.EvalSymlinks(temp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	fd, err := os.Open(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer fd.Close()
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	const group = "123456789001@g.us"
++	body := "Synthetic release link\nhttps://example.org/synthetic"
++	cfg := wandReceiverPolicy{dir: dir, journal: fd, store: "/synthetic", account: "15550000001@s.whatsapp.net",
++		publicKey: pub, groups: map[string]string{"Synthetic Group": group}, scopeSHA: strings.Repeat("a", 64)}
++	a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ApprovalID: strings.Repeat("b", 32),
++		Store: cfg.store, Account: cfg.account, GroupJID: group, GroupName: "Synthetic Group", ScopeSHA: cfg.scopeSHA,
++		ParticipantVersion: "SYNTHETIC_A", TextSHA: wandDigest([]byte(body)), ExpiresAt: time.Now().Add(time.Minute).Unix()}
++	req := func(a wandTextApproval) wandTextRequest {
++		bytes, err := json.Marshal(a)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return wandTextRequest{Approval: bytes, Signature: ed25519.Sign(priv, bytes), Text: body}
++	}
++	calls := 0
++	cfg.sendGroup = func(ctx context.Context, a wandTextApproval, txt string, start func() error) wandTextResult {
++		if txt != body || a.GroupJID != group {
++			t.Fatal("changed recipient or body")
++		}
++		if err := start(); err != nil {
++			t.Fatal(err)
++		}
++		calls++
++		return wandTextResult{Status: "uncertain", Code: "transport_uncertain"}
++	}
++	bad := req(a)
++	bad.Signature = nil
++	if out := wandExecuteGroupText(context.Background(), cfg, bad); out.Status != "not_uploaded" || calls != 0 {
++		t.Fatalf("unsigned: %+v", out)
++	}
++	bad = req(a)
++	bad.Text += "!"
++	if out := wandExecuteGroupText(context.Background(), cfg, bad); out.Status != "not_uploaded" || calls != 0 {
++		t.Fatalf("changed text: %+v", out)
++	}
++	if out := wandExecuteGroupText(context.Background(), cfg, req(a)); out.Status != "uncertain" || calls != 1 {
++		t.Fatalf("uncertain first: %+v", out)
++	}
++	if out := wandExecuteGroupText(context.Background(), cfg, req(a)); out.Status != "uncertain" || calls != 1 {
++		t.Fatalf("retry failed to preserve uncertainty: %+v", out)
++	}
++	a.ApprovalID = strings.Repeat("c", 32)
++	if out := wandExecuteGroupText(context.Background(), cfg, req(a)); out.Code != "duplicate" || calls != 1 {
++		t.Fatalf("new approval replay: %+v", out)
++	}
++	if _, err := os.Stat(filepath.Join(dir, "wand-group-approval-"+strings.Repeat("b", 32)+".terminal")); errors.Is(err, os.ErrNotExist) {
++		t.Fatal("no terminal by approval ID")
++	}
++}
+diff --git a/cmd/wacli/wand_receiver_csv.go b/cmd/wacli/wand_receiver_csv.go
+index c7aac52..92f6508 100644
+--- a/cmd/wacli/wand_receiver_csv.go
++++ b/cmd/wacli/wand_receiver_csv.go
+@@ -51,11 +51,13 @@ type wandCSVConsent struct {
+ }
+ 
+ type wandCSVRequest struct {
+-	Approval      []byte `json:"approval"`
+-	Signature     []byte `json:"signature"`
+-	Payload       []byte `json:"payload"`
+-	Caption       string `json:"caption"`
+-	PriorApproval []byte `json:"prior_approval,omitempty"`
++	Approval      []byte          `json:"approval"`
++	Signature     []byte          `json:"signature"`
++	Payload       []byte          `json:"payload"`
++	Caption       string          `json:"caption"`
++	PriorApproval []byte          `json:"prior_approval,omitempty"`
++	GroupText     json.RawMessage `json:"group_text,omitempty"`
++	GroupReview   string          `json:"group_review,omitempty"`
+ }
+ 
+ type wandCSVResult struct {
+@@ -71,6 +73,10 @@ type wandReceiverPolicy struct {
+ 	publicKey               ed25519.PublicKey
+ 	spacing                 sendSpacing
+ 	journal                 *os.File
++	groups                  map[string]string
++	scopeSHA                string
++	sendGroup               wandTextSender
++	inspectGroup            wandGroupInspector
+ }
+ 
+ type wandCSVExecutor func(context.Context, wandCSVConsent, wandCSVRequest, func() error) wandCSVResult
+@@ -342,7 +348,7 @@ func wandExecute(ctx context.Context, cfg wandReceiverPolicy, req wandCSVRequest
+ }
+ 
+ func startWandCSVReceiver(parent context.Context, cfg wandReceiverPolicy, execute wandCSVExecutor) (func(), error) {
+-	if len(cfg.publicKey) != ed25519.PublicKeySize || !strictPN.MatchString(cfg.account) || !strictPN.MatchString(cfg.to) ||
++	if len(cfg.publicKey) != ed25519.PublicKeySize || !strictPN.MatchString(cfg.account) || (!strictPN.MatchString(cfg.to) && len(cfg.groups) == 0) ||
+ 		cfg.account == cfg.to || !filepath.IsAbs(cfg.store) || !wandCurrentJournal(cfg) {
+ 		return nil, errors.New("invalid guarded receiver policy")
+ 	}
+@@ -391,7 +397,24 @@ func wandHandleReceiver(parent context.Context, conn *net.UnixConn, cfg wandRece
+ 	if err == nil && len(raw) <= wandCSVWireMax && ctx.Err() == nil {
+ 		var req wandCSVRequest
+ 		if wandDecodeFlat(raw, &req) == nil {
+-			result = wandExecute(ctx, cfg, req, execute)
++			if len(req.GroupText) > 0 || req.GroupReview != "" {
++				if len(req.Approval) > 0 || len(req.Signature) > 0 || len(req.Payload) > 0 || req.Caption != "" || len(req.PriorApproval) > 0 {
++					_ = json.NewEncoder(conn).Encode(result)
++					return
++				}
++				if len(req.GroupText) > 0 && req.GroupReview == "" {
++					var send wandTextRequest
++					if wandDecodeFlat(req.GroupText, &send) == nil {
++						_ = json.NewEncoder(conn).Encode(wandExecuteGroupText(ctx, cfg, send))
++						return
++					}
++				} else if req.GroupReview != "" && len(req.GroupText) == 0 && cfg.inspectGroup != nil && cfg.groups[req.GroupReview] != "" {
++					_ = json.NewEncoder(conn).Encode(cfg.inspectGroup(ctx, req.GroupReview))
++					return
++				}
++			} else {
++				result = wandExecute(ctx, cfg, req, execute)
++			}
+ 		}
+ 	}
+ 	_ = json.NewEncoder(conn).Encode(result)
+@@ -437,15 +460,16 @@ func requestWandCSV(ctx context.Context, dir string, req wandCSVRequest) (wandCS
+ 
+ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, spacing sendSpacing) (wandReceiverPolicy, error) {
+ 	var doc struct {
+-		PublicKey string `json:"operator_public_key"`
+-		Directory string `json:"journal_directory"`
+-		Device    int64  `json:"journal_device"`
+-		Inode     uint64 `json:"journal_inode"`
+-		Account   string `json:"account"`
+-		To        string `json:"to"`
++		PublicKey string          `json:"operator_public_key"`
++		Directory string          `json:"journal_directory"`
++		Device    int64           `json:"journal_device"`
++		Inode     uint64          `json:"journal_inode"`
++		Account   string          `json:"account"`
++		To        string          `json:"to"`
++		GroupText json.RawMessage `json:"group_text,omitempty"`
+ 	}
+ 	var cfg wandReceiverPolicy
+-	if policyFD < 3 || journalFD < 3 || policyFD == journalFD || !filepath.IsAbs(monitoring) || os.Getenv("WACLI_MEDIA_ROOTS") != "" {
++	if policyFD < 3 || journalFD < 3 || policyFD == journalFD || !filepath.IsAbs(monitoring) {
+ 		return cfg, errors.New("guarded receiver requires prevalidated supervisor descriptors and supported media policy")
+ 	}
+ 	policy := os.NewFile(uintptr(policyFD), "guarded-csv-policy")
+@@ -469,6 +493,9 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+ 	if err != nil || len(raw) > 4096 || wandDecodeFlat(raw, &doc) != nil {
+ 		return cfg, errors.New("invalid guarded receiver policy snapshot")
+ 	}
++	if doc.To != "" && os.Getenv("WACLI_MEDIA_ROOTS") != "" {
++		return cfg, errors.New("guarded CSV cannot prove the configured media-root policy")
++	}
+ 	key, err := hex.DecodeString(doc.PublicKey)
+ 	canonical, storeErr := filepath.EvalSymlinks(store)
+ 	if err != nil || len(key) != ed25519.PublicKeySize || storeErr != nil || wandPrivateDir(canonical) != nil {
+@@ -481,6 +508,13 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+ 	}
+ 	cfg = wandReceiverPolicy{dir: monitoring, store: canonical, account: doc.Account, to: doc.To,
+ 		publicKey: ed25519.PublicKey(key), spacing: spacing, journal: journal}
++	if len(doc.GroupText) > 0 {
++		cfg.groups, cfg.scopeSHA, err = wandParseGroupPolicy(doc.GroupText)
++		if err != nil {
++			return wandReceiverPolicy{}, err
++		}
++	}
++
+ 	if !wandCurrentJournal(cfg) {
+ 		return wandReceiverPolicy{}, errors.New("guarded receiver journal descriptor identity differs")
+ 	}
+@@ -493,7 +527,7 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+ 	}
+ 	id := stat.Sys().(*syscall.Stat_t)
+ 	if doc.Device != int64(id.Dev) || doc.Inode != uint64(id.Ino) ||
+-		!strictPN.MatchString(cfg.account) || !strictPN.MatchString(cfg.to) || cfg.account == cfg.to {
++		!strictPN.MatchString(cfg.account) || (cfg.to != "" && !strictPN.MatchString(cfg.to)) || (cfg.to == "" && len(cfg.groups) == 0) || cfg.account == cfg.to {
+ 		return wandReceiverPolicy{}, errors.New("guarded receiver journal identity or approval scope differs")
+ 	}
+ 	keep = true
+@@ -505,6 +539,9 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
+ 		return nil, errors.New("guarded receiver account differs from configured approval scope")
+ 	}
+ 	pacer := newSendPacer(cfg.spacing)
++	if len(cfg.groups) > 0 {
++		cfg.sendGroup, cfg.inspectGroup = wandGroupLive(a, cfg, pacer)
++	}
+ 	return startWandCSVReceiver(ctx, cfg, func(ctx context.Context, approval wandCSVConsent, req wandCSVRequest, begin func() error) wandCSVResult {
+ 		ctx, cancel := context.WithCancel(ctx)
+ 		defer cancel()

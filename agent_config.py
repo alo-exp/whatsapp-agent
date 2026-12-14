@@ -34,6 +34,7 @@ class GuardedCSVReceiver:
     policy_file: Path
     policy_sha256: str
     receiver_sha256: str
+    text_approval_inbox: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,8 @@ def parse_config(raw, *, allow_archive_job=False):
     if 'guarded_csv_receiver' in data:
         value = data['guarded_csv_receiver']
         keys = {'policy_file', 'policy_sha256', 'receiver_sha256'}
-        if (not isinstance(value, dict) or set(value) != keys
+        if (not isinstance(value, dict) or not keys <= value.keys()
+                or value.keys() - keys - {"text_approval_inbox"}
                 or any(not isinstance(value[k], str) or not re.fullmatch(r'[0-9a-f]{64}', value[k])
                        for k in ('policy_sha256', 'receiver_sha256'))
                 or data.get('archive_job_only')):
@@ -142,7 +144,13 @@ def parse_config(raw, *, allow_archive_job=False):
         policy = _absolute(value['policy_file'])
         if source in _resolved(policy).parents or _resolved(policy) == source:
             raise ConfigError('Guarded policy must be outside the source directory.')
-        guarded = GuardedCSVReceiver(policy, value['policy_sha256'], value['receiver_sha256'])
+        inbox = _absolute(value["text_approval_inbox"]) if "text_approval_inbox" in value else None
+        if inbox is not None:
+            real_inbox = _resolved(inbox)
+            if (real_inbox in (source, real_store) or source in real_inbox.parents
+                    or real_store in real_inbox.parents):
+                raise ConfigError("Owner approval inbox must be outside the source directory and paired store.")
+        guarded = GuardedCSVReceiver(policy, value['policy_sha256'], value['receiver_sha256'], inbox)
     return Settings(store=store, wacli=wacli, allowlist=allowlist,
                     allowlist_sha256=sha.lower(), monitoring_dir=monitoring,
                     acknowledgment_owner=owner, storage_limit_bytes=budget, guarded_csv_receiver=guarded,
