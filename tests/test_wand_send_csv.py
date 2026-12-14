@@ -62,9 +62,53 @@ class DeliveryTests(unittest.TestCase):
                         run(args)
                 call.assert_not_called()
                 with patch.dict(os.environ, {"WAND_ENABLE_PRIVATE_CSV_SEND": "1"}):
-                    doc = subprocess.CompletedProcess([], 0, b'{"data":{"authenticated":true,"lock_held":false}}')
+                    health = {"authenticated": True, "lock_held": False, "session_revoked": False,
+                              "connected": False, "store_dir": str(store)}
+                    def report(payload):
+                        return subprocess.CompletedProcess([], 0, json.dumps(
+                            {"success": True, "data": payload}).encode())
+                    doc = report(health)
+                    call.return_value = report(dict(health, lock_held=True))
+                    with self.assertRaises(ValueError):
+                        run(args)
+                    self.assertIn("--read-only", call.call_args.args[0])
+                    (store / ".send.sock").touch()
+                    with self.assertRaises(ValueError):
+                        run(args)
+                    (store / ".send.sock").unlink()
                     call.side_effect = [doc, subprocess.CompletedProcess([], 1, b""), doc]
                     self.assertEqual(run(args)["status"], "uncertain")
                     with self.assertRaises(FileExistsError):
                         run(args)
                 self.assertEqual(sum("send" in c.args[0] for c in call.call_args_list), 1)
+
+    def test_direct_receipt_requires_complete_matching_metadata(self):
+        import json
+        from wand_send_csv import direct_receipt
+        to = "15550001001@s.whatsapp.net"
+        file = {"name": "a.csv", "mime_type": "text/csv", "media": "document", "ptt": "false"}
+        base = {"sent": True, "id": "SERIAL123", "to": to, "file": file}
+        def receipt(body):
+            return direct_receipt(json.dumps({"success": True, "data": body}), to, "a.csv")
+        self.assertEqual(receipt(base), {"status": "accepted", "message_id": "SERIAL123"})
+        self.assertEqual(receipt(dict(base, store_warning="private")), {
+            "status": "accepted", "message_id": "SERIAL123", "local_history_warning": True})
+        for value in (None, [], dict(base, id=None), dict(base, to="15550001002@s.whatsapp.net"),
+                      dict(base, sent=1), dict(base, store_warning=None),
+                      dict(base, file=dict(file, name="b.csv")), dict(base, file=dict(file, media="image")),
+                      dict(base, file=dict(file, mime_type="text/plain")), dict(base, file=None)):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                receipt(value)
+        with self.assertRaises(ValueError):
+            direct_receipt('{"success":true,"success":false,"data":{}}', to, "a.csv")
+
+    def test_transport_environment_fail_closed(self):
+        from wand_send_csv import transport_env
+        store = Path("/synthetic/store")
+        env = {"WACLI_STORE_DIR": str(store), "WACLI_MEDIA_ROOTS": "/synthetic"}
+        self.assertEqual(transport_env(store, env), env)
+        for key, val in {"WACLI_READONLY": "1", "WACLI_STORE_DIR": "/other",
+                         "WACLI_ACCOUNT": "another", "WACLI_CONFIG": "/other",
+                         "WACLI_NEW_FLAG": ""}.items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                transport_env(store, {**env, key: val})

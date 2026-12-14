@@ -58,7 +58,11 @@ This is not a plugin tool, and sending is disabled unless the operator sets
 `WAND_ENABLE_PRIVATE_CSV_SEND=1`. Use only after explicit approval of the
 exact private DM, document and caption, with the authorized singleton handoff.
 It does not stop, start, relink or reconfigure the receiver. It refuses the
-inherited read-only policy, active pause/halt, and a locked or unverified store.
+inherited read-only policy, unknown wacli environment selectors, store override
+mismatches, active pause/halt, a receiver send socket, and a locked or
+unverified store. It retains existing media-root and storage policies. Keep
+competing processes stopped for the entire handoff: v0.20.0 can delegate a
+send through its socket if the receiver starts during a lock race.
 
 ```sh
 python3 -I -B wand_send_csv.py plan --config /private/config.json --to APPROVED_DM_JID \
@@ -67,9 +71,13 @@ python3 -I -B wand_send_csv.py plan --config /private/config.json --to APPROVED_
 
 Use private owner-only files. Re-run with `send` in place of `plan`, the
 same arguments, the explicit opt-in and `--approve` equal to the returned
-digest only after reviewing the exact payload and destination. The digest is a
+digest only after reviewing the exact payload and destination. The digest
+also binds the configured store path. The digest is a
 payload consistency check, not a substitute for approval. A durable local
 intent prevents a second submission with the same digest, including after an
 ambiguous result. Do not delete or reset the intent to retry. Wand invokes
 wacli once; underlying protocol retry behavior belongs to wacli. Verify any
-accepted message in the approved DM before claiming delivery.
+accepted message in the approved DM before claiming delivery. A response
+with `local_history_warning: true` means wacli accepted the send but could
+not record it locally; it does not authorize retry. Unexpected receipts or
+transport errors are reported without raw stdout or stderr.

@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_config import load_config, load_scope
 
 MAX_CSV = 1024 * 1024
-MARKERS = ("PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json")
+MARKERS = ("PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json", ".send.sock")
+POLICY_ENV = {"WACLI_MEDIA_ROOTS", "WACLI_SYNC_MAX_MESSAGES", "WACLI_SYNC_MAX_DB_SIZE"}
 
 
 def valid_dm(jid):
@@ -39,10 +40,52 @@ def read_private(path, limit):
     return data
 
 
-def authorization(to, data, name, caption):
-    payload = ["wand-private-csv-v1", to, hashlib.sha256(data).hexdigest(),
+def authorization(to, data, name, caption, store=None):
+    payload = ["wand-private-csv-v2", str(store), to, hashlib.sha256(data).hexdigest(),
                name, hashlib.sha256(caption.encode()).hexdigest()]
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+
+
+def transport_env(store, inherited):
+    """Retain known policy restrictions, reject unexpected transport selectors."""
+    for key, value in inherited.items():
+        if not key.startswith("WACLI_") or key in POLICY_ENV:
+            continue
+        if key == "WACLI_STORE_DIR" and value == str(store):
+            continue
+        raise ValueError("Unexpected or conflicting wacli environment.")
+    return inherited.copy()
+
+
+def unique_keys(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("Duplicate keys in transport response.")
+    return data
+
+
+def success_data(stdout):
+    receipt = json.loads(stdout, object_pairs_hook=unique_keys)
+    if (not isinstance(receipt, dict) or receipt.get("success") is not True
+            or not isinstance(receipt.get("data"), dict) or receipt.get("error") is not None):
+        raise ValueError("Unverified transport response.")
+    return receipt["data"]
+
+
+def direct_receipt(stdout, to, filename):
+    data = success_data(stdout)
+    expected_file = {"name": filename, "mime_type": "text/csv",
+                     "media": "document", "ptt": "false"}
+    message_id = data.get("id")
+    if (data.get("sent") is not True or data.get("to") != to or data.get("file") != expected_file
+            or not isinstance(message_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", message_id)):
+        raise ValueError("Unverified document receipt.")
+    result = {"status": "accepted", "message_id": message_id}
+    if "store_warning" in data:
+        if not isinstance(data["store_warning"], str) or not data["store_warning"].strip():
+            raise ValueError("Malformed local history warning.")
+        result["local_history_warning"] = True
+    return result
 
 
 def gate(store):
@@ -52,7 +95,7 @@ def gate(store):
             (store / name).lstat()
         except FileNotFoundError:
             continue
-        raise ValueError("Receiver pause or halt is active.")
+        raise ValueError("Receiver pause, halt or send socket is active.")
 
 
 def run(args):
@@ -69,26 +112,27 @@ def run(args):
     data = read_private(args.file, MAX_CSV)
     if not data or b"\0" in data or "\n" not in data.decode("utf-8"):
         raise ValueError("Expected a nonempty UTF-8 CSV.")
-    caption = read_private(args.caption_file, 1000).decode("utf-8").strip()
-    if not caption or "\0" in caption:
+    caption = read_private(args.caption_file, 1000).decode("utf-8")
+    if not caption.strip() or "\0" in caption:
         raise ValueError("Invalid caption.")
-    digest = authorization(args.to, data, args.filename, caption)
+    digest = authorization(args.to, data, args.filename, caption, settings.store.resolve())
     if args.command == "plan":
         return {"status": "dry_run", "approval": digest}
     if os.environ.get("WAND_ENABLE_PRIVATE_CSV_SEND") != "1" or not args.approve or not hmac.compare_digest(args.approve, digest):
         raise ValueError("Explicit opt-in and matching approval are required.")
-    if os.environ.get("WACLI_READONLY"):
-        raise ValueError("The inherited wacli read-only policy is active.")
+    env = transport_env(settings.store, os.environ)
     gate(settings.store)
     journal = settings.monitoring_dir
     private(journal.lstat(), is_dir=True)
-    env = os.environ.copy()
     prefix = [settings.wacli, "--store", str(settings.store), "--json", "--timeout", "25s"]
     check = subprocess.run(prefix + ["--read-only", "doctor"], capture_output=True, env=env,
                            stdin=subprocess.DEVNULL, timeout=30, check=True)
-    health = json.loads(check.stdout)["data"]
+    health = success_data(check.stdout)
     if (health.get("authenticated") is not True or health.get("lock_held") is not False
-            or health.get("session_revoked") or health.get("lock_owner_pid")):
+            or health.get("session_revoked") is not False or health.get("lock_owner_pid")
+            or health.get("connected") is not False or health.get("store_error")
+            or not isinstance(health.get("store_dir"), str)
+            or Path(health["store_dir"]).resolve() != settings.store.resolve()):
         raise ValueError("Authenticated unlocked store required.")
     gate(settings.store)
     fd = os.open(journal / ("wand-csv-" + digest + ".intent"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -96,6 +140,11 @@ def run(args):
         f.write("reserved; do not automatically retry\n")
         f.flush()
         os.fsync(f.fileno())
+    directory = os.open(journal, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
     with tempfile.TemporaryDirectory(prefix="wand-csv-", dir=journal) as scratch:
         payload = Path(scratch) / args.filename
         with os.fdopen(os.open(payload, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
@@ -107,12 +156,9 @@ def run(args):
                                     "--to", args.to, "--filename", args.filename,
                                     "--file", str(payload), "--caption", caption],
                                     capture_output=True, env=env, stdin=subprocess.DEVNULL, timeout=30)
-            evidence = json.loads(result.stdout)
-            response = evidence.get("data") or {}
-            message_id = response.get("message_id") or response.get("id")
-            if not result.returncode and evidence.get("success") is True and response.get("sent") is True and response.get("to") == args.to and isinstance(message_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", message_id):
-                return {"status": "accepted", "message_id": message_id}
-        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            if not result.returncode:
+                return direct_receipt(result.stdout, args.to, args.filename)
+        except (OSError, ValueError, AttributeError, RecursionError, subprocess.SubprocessError):
             pass
     return {"status": "uncertain", "action": "Verify delivery before any new approval. Do not retry automatically."}
 
@@ -129,7 +175,7 @@ def main():
     args = p.parse_args()
     try:
         result = run(args)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError):
         result = {"status": "blocked", "action": "Verify private inputs, authorization, singleton handoff and intent; never retry an uncertain send."}
     print(json.dumps(result))
     return 0 if result["status"] in {"dry_run", "accepted"} else 2
