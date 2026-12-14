@@ -1,0 +1,20 @@
+{
+  "name": "whatsapp-agent-local",
+  "interface": {
+    "displayName": "WhatsApp Agent (local)"
+  },
+  "plugins": [
+    {
+      "name": "whatsapp-read",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

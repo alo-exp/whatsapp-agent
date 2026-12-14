@@ -20,7 +20,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from agent_config import ConfigError, load_config
+from agent_config import BODY_SQL, ConfigError, load_config, scope_where
+from agent_config import load_scope as _shared_load_scope
 
 
 class CollectorError(RuntimeError):
@@ -87,36 +88,10 @@ def atomic(path, data):
 
 
 def load_scope(settings):
-    """Validate pinned bytes and exact, unique, nonempty chat identifiers."""
     try:
-        raw = settings.allowlist.read_bytes()
-    except OSError:
-        raise CollectorError('Allowlist unavailable.') from None
-    if digest(raw) != settings.allowlist_sha256:
-        raise CollectorError('Pinned allowlist changed; explicit scope review required.')
-    try:
-        data = json.loads(raw)
-        entries = data['entries']
-        if not isinstance(entries, list) or not entries:
-            raise ValueError
-        jids = set()
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise ValueError
-            jid, name = entry.get('jid'), entry.get('name')
-            if (not isinstance(jid, str) or
-                not re.fullmatch(r'[^@\s]+@(g\.us|s\.whatsapp\.net)', jid) or
-                jid in jids or not isinstance(name, str) or not name.strip()):
-                raise ValueError
-            jids.add(jid)
-    except (ValueError, TypeError, KeyError):
-        raise CollectorError('Allowlist entries invalid or empty.') from None
-    groups = sum(jid.endswith('@g.us') for jid in jids)
-    direct = sum(jid.endswith('@s.whatsapp.net') for jid in jids)
-    if ((settings.expected_groups is not None and groups != settings.expected_groups) or
-        (settings.expected_direct_chats is not None and direct != settings.expected_direct_chats)):
-        raise CollectorError('Allowlist counts differ from configured scope.')
-    return entries
+        return _shared_load_scope(settings)
+    except ConfigError as error:
+        raise CollectorError(str(error)) from None
 
 
 def _valid_event_ms(value):
@@ -314,12 +289,10 @@ class Collector:
                 connection.execute('PRAGMA query_only=ON')
                 connection.execute('BEGIN')
                 maximum = connection.execute('select coalesce(max(rowid),0) from messages').fetchone()[0]
-                placeholders, jids = ','.join('?' for _ in self.jids), sorted(self.jids)
-                columns = ("rowid,chat_jid,msg_id,ts,from_me,sender_name,"
-                           "COALESCE(NULLIF(display_text,''),NULLIF(text,''),media_caption,'') AS body,"
-                           "media_type,edited_ts")
-                scope = (f'chat_jid IN ({placeholders}) AND deleted_at IS NULL '
-                         'AND COALESCE(revoked,0)=0 AND COALESCE(deleted_for_me,0)=0')
+                jids = sorted(self.jids)
+                columns = ('rowid,chat_jid,msg_id,ts,from_me,sender_name,'
+                           + BODY_SQL + ' AS body,media_type,edited_ts')
+                scope = scope_where(len(jids))
                 first = state['cursor'] is None
                 cutoff = int(datetime.datetime.now(datetime.timezone.utc).timestamp() - hours * 3600)
                 if first:

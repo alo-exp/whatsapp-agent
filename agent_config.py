@@ -1,4 +1,5 @@
 """Fail-closed configuration shared by the local receiver and collector."""
+import hashlib
 import json
 import os
 import re
@@ -7,8 +8,25 @@ from pathlib import Path
 from typing import Optional
 
 
+# Single definition of what the collector and the read-only MCP server may see:
+# one chat identifier grammar, one exclusion predicate and one body expression.
+JID_PATTERN = r'[^@\s]+@(g\.us|s\.whatsapp\.net)'
+EXCLUSIONS_SQL = ('deleted_at IS NULL AND COALESCE(revoked,0)=0 '
+                  'AND COALESCE(deleted_for_me,0)=0')
+BODY_SQL = "COALESCE(NULLIF(display_text,''),NULLIF(text,''),media_caption,'')"
+
+
+def scope_where(count):
+    """SQL predicate (with `count` jid placeholders) for pinned, non-excluded rows."""
+    return 'chat_jid IN (' + ','.join('?' for _ in range(count)) + ') AND ' + EXCLUSIONS_SQL
+
+
 class ConfigError(ValueError):
     """A fixed, safe-to-display configuration error."""
+
+
+class ScopeError(ConfigError):
+    """Pinned scope validation failure with a fixed safe message."""
 
 
 @dataclass(frozen=True)
@@ -95,3 +113,35 @@ def load_config(path=None):
                     allowlist_sha256=sha.lower(), monitoring_dir=monitoring,
                     acknowledgment_owner=owner, storage_limit_bytes=budget,
                     **counts)
+
+def load_scope(settings):
+    """Validate pinned bytes and exact, unique, nonempty chat identifiers."""
+    try:
+        raw = settings.allowlist.read_bytes()
+    except OSError:
+        raise ScopeError('Allowlist unavailable.') from None
+    if hashlib.sha256(raw).hexdigest() != settings.allowlist_sha256:
+        raise ScopeError('Pinned allowlist changed; explicit scope review required.')
+    try:
+        data = json.loads(raw)
+        entries = data['entries']
+        if not isinstance(entries, list) or not entries:
+            raise ValueError
+        jids = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError
+            jid, name = entry.get('jid'), entry.get('name')
+            if (not isinstance(jid, str) or
+                not re.fullmatch(JID_PATTERN, jid) or
+                jid in jids or not isinstance(name, str) or not name.strip()):
+                raise ValueError
+            jids.add(jid)
+    except (ValueError, TypeError, KeyError):
+        raise ScopeError('Allowlist entries invalid or empty.') from None
+    groups = sum(jid.endswith('@g.us') for jid in jids)
+    direct = sum(jid.endswith('@s.whatsapp.net') for jid in jids)
+    if ((settings.expected_groups is not None and groups != settings.expected_groups) or
+        (settings.expected_direct_chats is not None and direct != settings.expected_direct_chats)):
+        raise ScopeError('Allowlist counts differ from configured scope.')
+    return entries

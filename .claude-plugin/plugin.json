@@ -1,0 +1,21 @@
+{
+  "name": "whatsapp-read",
+  "version": "0.1.0",
+  "author": {
+    "name": "whatsapp-agent"
+  },
+  "description": "Read-only search and catch-up over the approved local WhatsApp store. No sending, no network MCP, no writes.",
+  "mcpServers": {
+    "whatsapp-read": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "-B",
+        "${CLAUDE_PLUGIN_ROOT}/whatsapp_read.py"
+      ],
+      "env": {
+        "WHATSAPP_AGENT_CONFIG": "${WHATSAPP_AGENT_CONFIG:-}"
+      }
+    }
+  }
+}

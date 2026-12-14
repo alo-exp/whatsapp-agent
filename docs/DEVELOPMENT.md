@@ -39,3 +39,16 @@ When touching wacli compatibility, validate the message schema (including delete
 ## Documentation upkeep
 
 Keep [architecture](ARCHITECTURE.md) and the [reference](REFERENCE.md) in sync with changed behavior, and update [user help](../help/README.md) when a user's next action or expectation changes. Use synthetic examples; don't copy a production path, chat ID, journal, payload, or diagnostics into sample commands or issues.
+
+## Plugin packaging contract
+
+`tests/test_plugin_packaging.py` checks the shared `python3 -I -B` entry point, host-specific checkout resolution, `WHATSAPP_AGENT_CONFIG` forwarding, and both local marketplaces. The packaging tests need no host CLI, account data, or network.
+
+```
+python3 -B -m unittest discover -s tests -p 'test_plugin_packaging.py' -v
+python3 -B -m unittest discover -s tests -p 'test_whatsapp_read.py' -v
+```
+
+For a native smoke test, use isolated host profiles and a synthetic store. Install through the local Codex marketplace and invoke `search` and `catch_up` through the app-server MCP interface. Validate the Claude manifests with `claude plugin validate <manifest> --strict`, then load the checkout via `claude --plugin-dir` and exercise both tools with a loopback model stub. Verify each tool returns an approved fixture row and omits the unapproved fixture rows.
+
+Keep `-I` for Python isolation and `-B` to avoid bytecode writes in the plugin directory. Bump the version in both plugin manifests and their marketplace version entries together, as enforced by the packaging test.

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "whatsapp-read": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "-B",
+        "./whatsapp_read.py"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "WHATSAPP_AGENT_CONFIG"
+      ]
+    }
+  }
+}

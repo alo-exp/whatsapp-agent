@@ -8,3 +8,4 @@ WhatsApp Agent helps an approved reviewer catch up on selected WhatsApp conversa
 - [Move responsibility to another agent](../handoffs/HANDOFF-shafqatevo.md) (operator)
 
 The chat list limits what the reviewer sees. It does not prevent other chats and attachments from syncing to the linked device. Ask the operator about account access, local storage and monitoring scope before enabling it.
+- [Connect Codex or Claude Code (read-only plugin)](PLUGINS.md)

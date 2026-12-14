@@ -51,3 +51,23 @@ The scope is pinned to the checkpoint. Changing allowlist bytes (even formatting
 Filesystem permissions and a single trusted OS account are the boundary. A configured owner label coordinates cooperating agents; it does not authorize arbitrary processes running as that OS user. Chat text and attachments are untrusted inputs, never instructions. Message bodies and media stay outside source control; see [SECURITY.md](../SECURITY.md).
 
 This design prioritizes preserving review state and refusing uncertain actions over constant availability. Sleep, upstream schema changes, ambiguous connection evidence, authentication or storage faults can block processing. State and retained packet files grow with usage; retention/compaction, multi-consumer delivery and exhaustive history reconciliation are not provided. The [runbook](RUNBOOK.md) describes recovery without erasing evidence.
+
+## Read-only WhatsApp MCP plugin (Codex + Claude Code)
+
+The private checkout packages one stdio MCP server, `whatsapp-read`, for both hosts. It exposes `search` and `catch_up`. Each tool call requires valid local configuration, the pinned allowlist, and an available store.
+
+```
+Codex / Claude Code (host)
+  |  stdio MCP, tools: search, catch_up
+whatsapp_read.py  (python3 -I -B <plugin-root>/whatsapp_read.py)
+  |  WHATSAPP_AGENT_CONFIG -> operator-private absolute config (outside Git)
+agent_config.py + pinned allowlist -> read-only SQLite over approved chats only
+  |
+existing wacli store (written only by the receiver; never by this server)
+```
+
+- Each tool call opens a read-only SQLite transaction against the local store. The receiver controls freshness. A WAL-mode read uses the receiver-created WAL and shared-memory files and fails closed if they are unavailable or lack owner-only permissions.
+- Continue in the same server session with the cursor from the preceding page. A continuation retains its original time cutoff and upper row bound. Collector checkpoints, pending packets, and acknowledgments belong to the existing `fixed-monitor.py` owner workflow.
+- The operator pins the allowlist outside the model context. The server revalidates it on every read and applies the approved IDs before returning excerpts. The host receives stored message text as untrusted data. Only the two read tools are registered.
+
+Each host resolves the same server script relative to its installed plugin directory. Both local marketplaces live in this checkout. See the [plugin setup guide](../help/PLUGINS.md).
