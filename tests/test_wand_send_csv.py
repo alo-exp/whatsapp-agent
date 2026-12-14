@@ -31,7 +31,7 @@ class DeliveryTests(unittest.TestCase):
         import subprocess
         import time
         from unittest.mock import patch
-        from wand_send_csv import SENDER_VERSION, run
+        from wand_send_csv import SENDER_VERSION, authorization, intent_id, run, store_identity
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = root / "store"
@@ -111,7 +111,7 @@ class DeliveryTests(unittest.TestCase):
                     self.assertEqual(run(args)["status"], "uncertain")
                     intent = next(monitor.glob("*.intent"))
                     terminal = next(monitor.glob("*.terminal"))
-                    self.assertEqual(json.loads(intent.read_text()), {"status": "reserved"})
+                    self.assertEqual(json.loads(intent.read_text())["status"], "reserved")
                     self.assertEqual(json.loads(terminal.read_text()), {"status": "uncertain"})
                     self.assertEqual(terminal.stat().st_mode & 0o777, 0o600)
                     with self.assertRaises(FileExistsError):
@@ -159,6 +159,50 @@ class DeliveryTests(unittest.TestCase):
                 self.assertIn("wand-csv-preflight", invocation)
                 self.assertTrue({"--file", "--caption", "send"}.isdisjoint(invocation))
                 self.assertEqual(set(monitor.iterdir()), before)
+                args.command = "plan"
+                args.file, args.filename, args.caption_file = csv, "tasks.csv", caption
+                csv.write_text("Task\nLegacy\n")
+                previous_sender = "8" * 64
+                old_approval = authorization(to, csv.read_bytes(), args.filename, caption.read_text(),
+                                             store_identity(store), lid, previous_sender)
+                migration = "wand-csv-" + intent_id(to, csv.read_bytes())
+                first = monitor / (migration + ".intent")
+                old_record = b"reserved; do not automatically retry\n"
+                first.write_bytes(old_record)
+                first.chmod(0o600)
+                marker = store / ".last-send-at"
+                marker.write_text("2025-01-01T12:00:00Z\n")
+                marker.chmod(0o600)
+                os.utime(marker, (1735732800, 1735732800))
+                manifest = json.loads(approval.read_text())
+                manifest["digest"] = run(args)["approval"]
+                approval.write_text(json.dumps(manifest))
+                recovery = root / "recovery.json"
+                recovery.write_text(json.dumps({
+                    "version": 1, "operation": "single-csv-recovery", "to": to, "lid": lid,
+                    "store": str(store.resolve()), "digest": manifest["digest"], "expires_at": int(time.time()) + 600,
+                    "previous_intent_sha256": hashlib.sha256(first.read_bytes()).hexdigest(),
+                    "proof": {"kind": "legacy-before-upload", "legacy_release": "0.20.0-wand-strict-csv.1",
+                              "marker_sha256": hashlib.sha256(marker.read_bytes()).hexdigest(),
+                              "marker_mtime_ns": marker.stat().st_mtime_ns, "previous_terminated": True,
+                              "singleton_verified": True, "no_matching_receipt": True, "independent_review": True,
+                              "previous_sender_sha256": previous_sender, "previous_approval_digest": old_approval},
+                }))
+                recovery.chmod(0o600)
+                args.command, args.approval_file, args.recovery_file = "send", approval, recovery
+                call.side_effect = [version, doc, report(receipt), version, doc]
+                with patch.dict(os.environ, {"WAND_ENABLE_PRIVATE_CSV_SEND": "1",
+                                             "WAND_ENABLE_CSV_SINGLE_RECOVERY": "1"}):
+                    self.assertEqual(run(args)["status"], "accepted")
+                    with self.assertRaises(FileExistsError):
+                        run(args)
+                self.assertEqual(first.read_bytes(), old_record)
+                retry = json.loads((monitor / (migration + ".retry.intent")).read_text())
+                self.assertEqual(retry["original"], first.name)
+                self.assertFalse((monitor / (migration + ".terminal")).exists())
+                self.assertEqual(json.loads((monitor / (migration + ".retry.terminal")).read_text())["status"],
+                                 "accepted")
+
 
     def test_direct_receipt_requires_complete_matching_metadata(self):
         import json
@@ -242,3 +286,58 @@ class DeliveryTests(unittest.TestCase):
                      {"to":"15550001002@s.whatsapp.net"}, {"digest":"a" * 64}):
             with self.subTest(edit=edit), self.assertRaises(ValueError):
                 validate_preflight_approval(json.dumps({**record, **edit}), to, lid, store, checksum, now=1000)
+
+    def test_single_recovery_requires_original_and_deterministic_proof(self):
+        import hashlib
+        import json
+        import time
+        from wand_send_csv import validate_recovery
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp)
+            first = store / "original.intent"
+            term = store / "original.terminal"
+            marker = store / ".last-send-at"
+            first.write_bytes(b"reserved; do not automatically retry\n")
+            marker.write_bytes(b"2025-01-01T12:00:00.123456789Z\n")
+            import os
+            os.utime(marker, (1735732800, 1735732800))
+            for f in (first, marker):
+                f.chmod(0o600)
+            digest = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
+            to, lid, now, approval = "15550001001@s.whatsapp.net", "17770000005@lid", int(time.time()), "1" * 64
+            common = {"version": 1, "operation": "single-csv-recovery", "to": to,
+                      "lid": lid, "store": str(store), "digest": approval, "expires_at": now + 600,
+                      "previous_intent_sha256": digest(first)}
+            legacy = {"kind": "legacy-before-upload", "legacy_release": "0.20.0-wand-strict-csv.1",
+                      "marker_before_sha256": digest(marker), "marker_after_sha256": digest(marker),
+                      "previous_sender_sha256": "2" * 64, "previous_approval_digest":"3" * 64,
+                      "previous_terminated": True, "singleton_verified": True,
+                      "no_matching_receipt": True, "independent_review": True}
+            def check(review):
+                return validate_recovery(json.dumps({**common, "proof":review}), to, lid, store,
+                                         approval, first, term, now=now, logical="4" * 64,
+                                         legacy_digest=lambda prior_sender: "3" * 64)
+            self.assertEqual(check(legacy)["kind"], "legacy-before-upload")
+            for mutation in ({"marker_after_sha256": "f" * 64}, {"no_matching_receipt":False},
+                             {"independent_review":False}, {"legacy_release":"0.20.0"}, {"previous_approval_digest":"5" * 64}):
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    check({**legacy, **mutation})
+            persisted = {k: v for k, v in legacy.items() if not k.startswith("marker_")}
+            persisted.update(marker_sha256=digest(marker), marker_mtime_ns=marker.stat().st_mtime_ns)
+            self.assertEqual(check(persisted)["kind"], "legacy-before-upload")
+            with self.assertRaises(ValueError):
+                check({**persisted, "marker_mtime_ns": 0})
+            first.write_text(json.dumps({"status":"reserved","logical_sha256":"4" * 64}) + "\n")
+            common["previous_intent_sha256"] = digest(first)
+            term.write_text('{"status":"uncertain"}\n')
+            term.chmod(0o600)
+            with self.assertRaises(ValueError):
+                check(legacy)
+            with self.assertRaises(ValueError):
+                check({"kind":"structured-before-upload", "terminal_sha256":digest(term)})
+            term.write_text('{"status":"not_uploaded","code":"directory_unavailable","evidence":"strict-child-v1"}\n')
+            self.assertEqual(check({"kind":"structured-before-upload",
+                                    "terminal_sha256":digest(term)})["kind"], "structured-before-upload")
+            term.write_text('{"status":"not_uploaded","code":"local_gate_failed"}\n')
+            with self.assertRaises(ValueError):
+                check({"kind":"structured-before-upload", "terminal_sha256":digest(term)})

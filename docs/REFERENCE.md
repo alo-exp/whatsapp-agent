@@ -123,3 +123,44 @@ phase record with no content, recipient or raw tool output; an unavailable
 terminal record is not proof of inaction. Existing intents, including attempts
 from older versions, are not altered or overridden by diagnosis or by later
 preflight success. No automatic retry.
+
+**One independently authorized recovery, not an automatic retry.** Only if
+the prior operation is independently resolved as not having uploaded, make a
+fresh `plan`/ordinary send approval and a separate private
+`--recovery-file` consent. Set both send opt-in and
+`WAND_ENABLE_CSV_SINGLE_RECOVERY=1`. The recovery manifest has exactly
+`version: 1`, `operation: "single-csv-recovery"`, the same `to`, `lid`,
+canonical `store`, fresh send `digest`, short `expires_at`, the
+`previous_intent_sha256`, and a `proof` object. The original reservation must refer to the same exact decoded caption,
+filename, CSV bytes, store, approved phone JID and LID across versions. The
+deduplication key remains the same CSV bytes and logical phone JID so simply
+changing a caption or filename cannot bypass it.
+
+For a structured prior attempt, proof is
+`{"kind":"structured-before-upload","terminal_sha256":"REVIEWED_ORIGINAL_TERMINAL_SHA256"}`.
+Only a prior durable, authenticated strict-child `not_uploaded` terminal with
+a known phase reason is eligible. An ambiguous or absent terminal does not
+qualify. There is one narrowly scoped legacy exception for the pre-evidence
+strict `0.20.0-wand-strict-csv.1` reservation format. Independent review must
+confirm the original process terminated, singleton handoff was valid, no
+matching receipt was found, and the persistent pre-upload marker's
+authenticated custody and chronology rule out crossing the upload boundary.
+The legacy proof has `kind: "legacy-before-upload"`,
+`legacy_release: "0.20.0-wand-strict-csv.1"`, and exactly the boolean
+attestations `previous_terminated`, `singleton_verified`,
+`no_matching_receipt`, `independent_review`, all true. Supply either
+`marker_before_sha256` and `marker_after_sha256` if both were observed, or
+the independently reviewed existing marker's `marker_sha256` and
+`marker_mtime_ns`. The proof also requires the preserved
+`previous_sender_sha256` and `previous_approval_digest`; Wand recomputes the
+previous approval digest from the exact supplied payload, caption, filename,
+store and route to reject any logical change. Both embedded marker timestamp and filesystem mtime must
+predate the old reservation; missing, replaced, untrusted or ambiguous
+evidence blocks recovery. These corroborating checks do not replace the local
+operator's review and do not validate arbitrary claims made by code running
+as that same user. No source or message contents belong in the manifest.
+
+Wand appends one separate private recovery intent with hashes linking the
+original reservation, proof and fresh consent. It never clears or rewrites
+any original record, and never tries a third time, including after a
+pre-upload failure of the single recovery.

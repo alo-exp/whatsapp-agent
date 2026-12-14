@@ -1,5 +1,5 @@
 diff --git a/cmd/wacli/root.go b/cmd/wacli/root.go
-index 98cae6b..251880f 100644
+index 98cae6b..2e9067e 100644
 --- a/cmd/wacli/root.go
 +++ b/cmd/wacli/root.go
 @@ -16,7 +16,7 @@ import (
@@ -7,7 +7,7 @@ index 98cae6b..251880f 100644
  )
  
 -const sourceVersion = "0.20.0"
-+const sourceVersion = "0.20.0-wand-strict-csv.2"
++const sourceVersion = "0.20.0-wand-strict-csv.4"
  
  var version string
  
@@ -213,25 +213,31 @@ index df5f052..3f18f73 100644
  	cmd.Flags().StringVar(&filePath, "file", "", "path to file")
 diff --git a/cmd/wacli/send_file_strict.go b/cmd/wacli/send_file_strict.go
 new file mode 100644
-index 0000000..81acd1a
+index 0000000..bf2a1e0
 --- /dev/null
 +++ b/cmd/wacli/send_file_strict.go
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,313 @@
 +package main
 +
 +import (
 +	"context"
++	"crypto/tls"
++	"crypto/x509"
 +	"database/sql"
 +	"errors"
 +	"fmt"
++	"net"
 +	"os"
 +	"path/filepath"
 +	"regexp"
++	"strings"
++	"time"
 +
 +	"github.com/openclaw/wacli/internal/app"
 +	"github.com/openclaw/wacli/internal/lock"
 +	"github.com/openclaw/wacli/internal/out"
 +	"github.com/spf13/cobra"
++	"go.mau.fi/whatsmeow/socket"
 +	"go.mau.fi/whatsmeow/types"
 +)
 +
@@ -369,6 +375,72 @@ index 0000000..81acd1a
 +	return "store_open_failed"
 +}
 +
++func strictConnectFailure(stage string, err error) string {
++	if errors.Is(err, context.Canceled) {
++		return "connect_canceled"
++	}
++	message := err.Error()
++	noise := strings.HasPrefix(message, "noise handshake failed:")
++	if noise && (errors.Is(err, context.DeadlineExceeded) || strings.Contains(message, "timed out waiting for handshake response")) {
++		return "connect_noise_timeout"
++	}
++	if errors.Is(err, context.DeadlineExceeded) {
++		if stage == "login" {
++			return "connect_login_timeout"
++		}
++		if errors.Is(err, socket.ErrDialFailed) {
++			return "connect_websocket_timeout"
++		}
++		return "connect_socket_timeout"
++	}
++	var dns *net.DNSError
++	if errors.As(err, &dns) {
++		return "connect_dns_failed"
++	}
++	var cert *tls.CertificateVerificationError
++	var unknownCA x509.UnknownAuthorityError
++	var badHostname x509.HostnameError
++	var invalidCert x509.CertificateInvalidError
++	if errors.As(err, &cert) || errors.As(err, &unknownCA) || errors.As(err, &badHostname) || errors.As(err, &invalidCert) {
++		return "connect_tls_trust"
++	}
++	// These are fixed wrapper prefixes from the pinned upstream. Never emit
++	// the suffixes (hostnames, URLs, raw endpoint replies or auth details).
++	switch {
++	case noise:
++		return "connect_noise_failed"
++	case errors.Is(err, socket.ErrDialFailed):
++		var op *net.OpError
++		if errors.As(err, &op) {
++			return "connect_network_failed"
++		}
++		return "connect_websocket_failed"
++	case strings.HasPrefix(message, "WhatsApp session was revoked:"):
++		return "connect_session_revoked"
++	case strings.HasPrefix(message, "WhatsApp client is outdated;"):
++		return "connect_client_outdated"
++	case strings.HasPrefix(message, "WhatsApp account is temporarily banned:"):
++		return "connect_account_restricted"
++	case message == "WhatsApp stream was replaced by another client":
++		return "connect_stream_replaced"
++	case strings.HasPrefix(message, "failed to refresh WhatsApp authentication token:"):
++		return "connect_token_refresh_failed"
++	case message == "WhatsApp login requires a reconnect":
++		return "connect_reconnect_required"
++	case strings.HasPrefix(message, "WhatsApp login failed:"), strings.HasPrefix(message, "WhatsApp stream error before login:"):
++		return "connect_login_rejected"
++	case strings.HasPrefix(message, "clear session revoked marker:"):
++		return "connect_session_marker_failed"
++	}
++	if stage == "login" {
++		return "connect_login_unclassified"
++	}
++	if stage == "open" || stage == "prepare" {
++		return "connect_session_unavailable"
++	}
++	return "connect_failed"
++}
++
 +func checkStrictCSVSession(ctx context.Context, a *app.App, pn, lid types.JID) (string, error) {
 +	if err := a.EnsureAuthed(ctx); err != nil {
 +		return "not_authenticated", err
@@ -380,8 +452,15 @@ index 0000000..81acd1a
 +	if err != nil || cached != lid {
 +		return "cached_mapping_mismatch", fmt.Errorf("strict CSV approved LID does not match the paired store")
 +	}
-+	if err := a.Connect(ctx, false, nil); err != nil {
-+		return "connect_failed", err
++	// Keep one bounded authenticated connection, without pairing or a
++	// background reconnect loop. Login confirmation must succeed before identity.
++	if _, ok := a.WA().SetAutoReconnect(false); !ok {
++		return "connect_session_unavailable", fmt.Errorf("strict CSV cannot isolate the paired connection")
++	}
++	connectCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
++	defer cancel()
++	if stage, err := a.ConnectAuthenticatedQuiet(connectCtx); err != nil {
++		return strictConnectFailure(stage, err), err
 +	}
 +	if err := requireStrictCSVRecipient(ctx, a.WA(), pn, lid); err != nil {
 +		var code identityPhase
@@ -453,23 +532,26 @@ index 0000000..81acd1a
 +}
 diff --git a/cmd/wacli/send_file_strict_test.go b/cmd/wacli/send_file_strict_test.go
 new file mode 100644
-index 0000000..88da69f
+index 0000000..f87f9c7
 --- /dev/null
 +++ b/cmd/wacli/send_file_strict_test.go
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,192 @@
 +package main
 +
 +import (
 +	"context"
++	"crypto/x509"
 +	"database/sql"
 +	"errors"
 +	"fmt"
 +	"github.com/openclaw/wacli/internal/lock"
++	"net"
 +	"os"
 +	"path/filepath"
 +	"strings"
 +	"testing"
 +
++	"go.mau.fi/whatsmeow/socket"
 +	"go.mau.fi/whatsmeow/types"
 +)
 +
@@ -621,3 +703,84 @@ index 0000000..88da69f
 +		t.Fatal("preflight accepted a file parameter")
 +	}
 +}
++
++func TestStrictCSVConnectCodesNeverExposeRawSuffix(t *testing.T) {
++	for _, fixture := range []struct {
++		stage string
++		err   error
++		code  string
++	}{
++		{"login", context.DeadlineExceeded, "connect_login_timeout"},
++		{"socket", context.DeadlineExceeded, "connect_socket_timeout"},
++		{"socket", fmt.Errorf("%w: %w", socket.ErrDialFailed, context.DeadlineExceeded), "connect_websocket_timeout"},
++		{"socket", errors.New("noise handshake failed: timed out waiting for handshake response"), "connect_noise_timeout"},
++		{"socket", fmt.Errorf("noise handshake failed: %w", context.DeadlineExceeded), "connect_noise_timeout"},
++		{"socket", fmt.Errorf("%w: %w", socket.ErrDialFailed, &net.DNSError{Name: "private"}), "connect_dns_failed"},
++		{"socket", x509.UnknownAuthorityError{}, "connect_tls_trust"},
++		{"socket", fmt.Errorf("noise handshake failed: private"), "connect_noise_failed"},
++		{"socket", fmt.Errorf("%w: server raw details", socket.ErrDialFailed), "connect_websocket_failed"},
++		{"login", errors.New("WhatsApp stream was replaced by another client"), "connect_stream_replaced"},
++		{"login", errors.New("WhatsApp login failed: raw account data"), "connect_login_rejected"},
++		{"login", errors.New("unknown raw error"), "connect_login_unclassified"},
++	} {
++		if got := strictConnectFailure(fixture.stage, fixture.err); got != fixture.code {
++			t.Fatalf("expected %s got %s", fixture.code, got)
++		}
++	}
++}
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 9d0a943..9facf2d 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -285,29 +285,40 @@ func (a *App) AllowUnauthed() bool { return a.opts.AllowUnauthed }
+ func (a *App) ReadOnly() bool      { return a.opts.ReadOnly }
+ 
+ func (a *App) Connect(ctx context.Context, allowQR bool, qrWriter func(string)) error {
++	_, err := a.connectWithOptions(ctx, wa.ConnectOptions{AllowQR: allowQR, OnQRCode: qrWriter})
++	return err
++}
++
++// ConnectAuthenticatedQuiet uses the receiver's quiet, bounded socket
++// configuration, but requires the ordinary command's confirmed-login gate.
++func (a *App) ConnectAuthenticatedQuiet(ctx context.Context) (string, error) {
++	return a.connectWithOptions(ctx, wa.ConnectOptions{
++		SuppressInitialAvailablePresence: true,
++		DetachSocket:                     true,
++	})
++}
++
++func (a *App) connectWithOptions(ctx context.Context, options wa.ConnectOptions) (string, error) {
+ 	if a.opts.ReadOnly {
+-		return fmt.Errorf("read-only mode: command would connect to WhatsApp")
++		return "open", fmt.Errorf("read-only mode: command would connect to WhatsApp")
+ 	}
+ 	if err := a.OpenWA(); err != nil {
+-		return err
++		return "open", err
+ 	}
+ 	select {
+ 	case <-ctx.Done():
+-		return ctx.Err()
++		return "gate", ctx.Err()
+ 	case <-a.connectGate:
+ 	}
+ 	defer func() { a.connectGate <- struct{}{} }()
+ 	if err := ctx.Err(); err != nil {
+-		return err
++		return "gate", err
+ 	}
+ 	if err := a.sessionState.prepareConnect(a.wa.IsConnected); err != nil {
+-		return err
++		return "prepare", err
+ 	}
+-	if err := a.wa.Connect(ctx, wa.ConnectOptions{
+-		AllowQR:  allowQR,
+-		OnQRCode: qrWriter,
+-	}); err != nil {
+-		return err
++	if err := a.wa.Connect(ctx, options); err != nil {
++		return "socket", err
+ 	}
+-	return a.sessionState.waitForLogin(ctx)
++	return "login", a.sessionState.waitForLogin(ctx)
+ }

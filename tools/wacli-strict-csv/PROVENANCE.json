@@ -7,9 +7,10 @@
     "go.sum": "91aea732824dc63ad6d2e0969b722bf386a5740dbfae182cf3d092e001434fec",
     "cmd/wacli/root.go": "ed0f9e012fb499b705a0295660361720985c6c9c6c93fffbc4b3e9777618d5f9",
     "cmd/wacli/send_file.go": "a5fc199854970c5a257f3827f57e721aa4a8f93f90008881706a01a6a877e19b",
-    "cmd/wacli/send_file_cmd.go": "64e6b08bfa466d1fc89706c2703d01fe4fb66c48bb35eed09ce95604cb93de88"
+    "cmd/wacli/send_file_cmd.go": "64e6b08bfa466d1fc89706c2703d01fe4fb66c48bb35eed09ce95604cb93de88",
+    "internal/app/app.go": "4610bbed024720c804f1edbe4552f139f59aaf3b22902c77edcf3d8e83527212"
   },
-  "patch_sha256": "955aaad61a6b45762ae60b454d5c45bc71f5b6642d8ab5ca3463a4ea2efe75d2",
-  "source_version": "0.20.0-wand-strict-csv.2",
+  "patch_sha256": "50f0cb9f4b89885bfbbeb6686f1427f14c75157d46e13ae99f1373c4cef2b4c1",
+  "source_version": "0.20.0-wand-strict-csv.4",
   "dependency": "go.mau.fi/whatsmeow@v0.0.0-20260921121126-35ae40906e74"
 }

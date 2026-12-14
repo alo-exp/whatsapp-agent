@@ -27,7 +27,7 @@ CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 \
 shasum -a 256 ../wacli-wand-strict-csv
 ```
 
-Require `wacli 0.20.0-wand-strict-csv.2`. Record the executable hash from this
+Require `wacli 0.20.0-wand-strict-csv.4`. Record the executable hash from this
 qualified build and supply it to Wand. Never choose a hash produced by an
 unreviewed or externally supplied executable. Neither version string nor a
 hash provided by the same untrusted party authenticates the sender. Never
@@ -64,3 +64,11 @@ lock/authentication/exact mapping checks. It does contact WhatsApp and may
 refresh the paired store's identity cache; only use it through Wand's
 separately authorized operator preflight. Do not confuse it with the offline
 cached identity command. Neither is a way to reset an uncertain attempt.
+
+The strict session uses the same bounded detached socket dial and quiet
+presence policy as an authenticated receiver, with the ordinary command's
+confirmed-login gate still required. A 45-second connection/login deadline
+runs within Wand's 65-second overall child deadline; the Python watchdog is
+70 seconds. Strict mode explicitly disables background reconnect. Phases
+distinguish WebSocket dial, Noise handshake and login confirmation failures,
+without reporting private URLs or raw transport diagnostics.
