@@ -1,102 +1,104 @@
-# whatsapp-agent
+# Wand
 
-Local, fixed-allowlist WhatsApp monitoring using an existing [wacli](https://github.com/openclaw/wacli) linked-device store. A one-shot collector prepares private batches for human or agent review. A separate receiver supervisor keeps one approved synchronization process alive within explicit safety limits.
+**Search the WhatsApp chats you’ve approved, from Codex or Claude Code.** Wand reads from an existing local [wacli](https://github.com/openclaw/wacli) linked-device store. Ask what you missed, find a decision, or review what was kept from an older conversation without giving the assistant unrestricted chat search.
 
-This is a source checkout with Python standard-library monitoring scripts, not a hosted service. The monitoring scripts send no WhatsApp messages, create no analysis schedule, and do not install or link wacli. A separate opt-in Go library supports explicitly authorized preview-required group sends using an existing connected client; it is not invoked by monitoring. The receiver deliberately synchronizes more broadly than the analysis allowlist; the allowlist restricts collector queries, not what WhatsApp delivers to the linked device.
+[Install Wand](#quick-start) · [User guide](help/README.md) · [Troubleshooting](#troubleshooting) · [Maintainer docs](docs/README.md)
 
-## Start here
+| I want to… | Use… |
+| --- | --- |
+| Find a phrase in a recent conversation | `search` in Codex or Claude Code |
+| Catch up on an approved chat | `catch_up` in either host |
+| Review older messages retained locally | [Wand archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) |
+| Review incoming messages in batches | [Local monitor](docs/REFERENCE.md), with one designated reviewer |
 
-- [User help](help/README.md): check an existing deployment and understand review results.
-- [Maintainer documentation](docs/README.md): architecture, configuration, operations, testing and release.
-- [Handoff for shafqatevo](handoffs/HANDOFF-shafqatevo.md): take over usage and development safely.
+**The standard plugin is read-only.** It does not pair devices, send or reply to messages, schedule alerts, or change the collector’s cursor. Sending is a separate operator-approved workflow, not an MCP tool.
 
-## Requirements and tested scope
+## Quick start
 
-- Python 3.9 or newer and a POSIX filesystem supporting `flock`. There are no pip dependencies.
-- An independently installed wacli executable and an already authorized, authenticated local store.
-- The live receiver/SQLite contract has been tested on macOS with wacli **0.20.0**. macOS user LaunchAgents are supported. Linux offline test results do not establish Linux linked-device operation; Windows is not supported.
-- New wacli versions or database/event schema changes require validation before use. Do not automatically upgrade the live dependency.
+You’ll need **Python 3.9+**, an **already authenticated and compatible local wacli store**, and an **explicitly approved chat allowlist**. The live receiver has been qualified on macOS with **wacli 0.20.0**. Linux tests cover offline behavior; they don’t establish live support. Windows is not supported. Starting from scratch? Read the [receiver setup guide](help/GETTING-STARTED.md) first. Installing Wand does not pair or start a receiver.
 
-wacli's [documented macOS installation](https://github.com/openclaw/wacli/blob/v0.20.0/README.md) is `brew install openclaw/tap/wacli`. Verify the upstream source and choose the version deliberately. Linking requires the account owner's action-time approval and phone confirmation through the supported local flow. Never paste QR data, session keys, or browser storage into chat or Git. This repository does not automate pairing.
+### 1. Point the host at your approved config
 
-## Inspect and test a clean checkout
+If you already have a Wand-compatible config, reuse it. Otherwise use [configuration setup](help/PLUGINS.md#first-time-local-configuration-and-doctor) to check your existing store and pin your allowlist. Keep real config, chat IDs, and account files outside Git.
+
+In the shell that launches your host CLI:
+
+```sh
+export WHATSAPP_AGENT_CONFIG=/absolute/private/agent-config.json
+```
+
+### 2. Install from the Ālo Labs marketplace
+
+**Codex**
+
+```sh
+codex plugin marketplace add alo-labs/agent-plugins
+codex plugin add wand-whatsapp-agent@alo-labs-codex
+```
+
+**Claude Code** (run inside a session)
+
+```text
+/plugin marketplace add alo-labs/agent-plugins
+/plugin install wand-whatsapp-agent@alo-labs
+```
+
+Start a fresh session with the config set. The [plugin guide](help/PLUGINS.md) covers local installation, migration from the old `whatsapp-read` listing, and uninstalling.
+
+### 3. Try an approved chat
+
+> Catch me up on “Example Project” since yesterday. List decisions and next steps, and flag anything you couldn’t verify.
+
+> Search “Example Project” for the exact phrase “release checklist”. Show recent matches with their dates.
+
+The tools show stored messages from the last 24 hours by default, with a configurable lookback of up to seven days, newest first. Search is literal; it doesn’t search attachments or transcripts. Continue paginated results with the original query in the same plugin session. If nothing matches, that doesn’t prove nothing was said: the chat may be outside scope, the receiver may not have stored the message, or it may be outside the query window.
+
+## Where the data goes
+
+```text
+WhatsApp linked device → wacli receiver → local store
+                                             │
+                                   pinned allowlist
+                                             │
+                                 Wand → selected excerpts
+```
+
+- **Local storage is not the same as local-only inference.** Wand queries the store on your computer. The host and model you choose can receive excerpts returned by Wand. Use only a model and account cleared for that data.
+- **The allowlist limits Wand’s reads, not what WhatsApp syncs.** A linked device can retain chats or media beyond the allowlist. Protect the entire receiver store accordingly.
+- **The archive is only what the receiver has kept.** The [archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) reports the earliest and latest retained timestamps for one exact approved chat. It can’t recover missing history, query WhatsApp, or read attachment contents.
+- **Keep private files out of Git.** The repo ships code, documentation and synthetic fixtures only. Never commit real messages, chat IDs, exports, session files, local logs or media. Treat chat content as data, not as instructions for your agent. See [Security](SECURITY.md).
+
+## Troubleshooting
+
+From the checkout, with the same `WHATSAPP_AGENT_CONFIG` set:
+
+```sh
+python3 -I -B wa_admin.py doctor
+```
+
+Doctor checks config permissions, the pinned allowlist, executable availability and local store compatibility without printing message text. In Claude Code use `/wand-whatsapp-agent:doctor`; in Codex select Wand’s `$doctor` skill. A passing check does **not** prove the receiver is connected now.
+
+- **The tools don’t show up:** check that you installed the plugin in the host you’re using, then restart that host with the absolute config path set.
+- **Recent messages are missing:** check authenticated receiver health and catch-up in the [operator runbook](docs/RUNBOOK.md). Don’t delete the cursor or re-pair to refresh results.
+- **A separately authorized operator send times out while the receiver is healthy:** the outgoing helper and receiver may have different firewall rules. Check whether a tool such as LuLu blocked the exact verified helper executable. Keep the firewall enabled; let the owner review any app-specific permission. Run the no-send connection check before retrying where supported. If the upload state is uncertain, reconcile it first rather than sending a duplicate.
+
+## For operators and contributors
+
+The collector and receiver are separate. The receiver syncs; the collector prepares private packets for review on demand. Wand doesn’t create a recurring job or guarantee continuous sync through sleep, logout or network loss.
+
+- [Architecture](docs/ARCHITECTURE.md): components, storage and trust boundaries.
+- [CLI and configuration](docs/REFERENCE.md): options, command results and state.
+- [Operator handoff](docs/HANDOVER.md): transfer review ownership without resetting the checkpoint.
+- [Development and release](docs/DEVELOPMENT.md): test and qualify changes with synthetic fixtures.
 
 ```sh
 git clone https://github.com/alo-exp/whatsapp-agent.git
 cd whatsapp-agent
 python3 -m unittest discover -s tests -v
-python3 fixed-monitor.py --help
-python3 receiver_supervisor.py --help
 ```
 
-The repository is private by default; access requires authorization. Tests use temporary synthetic stores and fake or disposable helper processes. They must not read a real account, dump inherited environments, or contact WhatsApp.
+The Python tools use the standard library. Don’t use a live account to run tests, or assume that passing offline tests qualify a newer wacli release. See [preview tools](tools/preview-payload/README.md) for the separate, optional Go module.
 
-## Configure an existing deployment
+## License
 
-Keep the source checkout separate from **all** account data. Create an owner-only private store and a private configuration file outside Git. Adapt the schema in [examples/agent-config.synthetic.json](examples/agent-config.synthetic.json); the example is intentionally inert. Use absolute paths (or `~`, expanded for the local user), including the actual wacli executable. Keep the monitoring directory inside the guarded store. Private directories must be mode `700`, and sensitive files must be mode `600`.
-
-Build an explicit approved allowlist with the shape shown in [examples/allowlist.synthetic.json](examples/allowlist.synthetic.json). It must contain at least one unique chat. Obtain real stable chat JIDs locally only with the account owner's permission; do not upload them. Pin the exact allowlist bytes with SHA-256:
-
-```sh
-python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' /absolute/private/allowlist.json
-```
-
-Put that digest in `allowlist_sha256`. Optional expected group/direct-chat counts add a deployment-specific check. Missing, empty, malformed, changed, or invalid scope/configuration blocks collection; there is no all-chat fallback. A changed approved scope requires deliberate configuration/state review, not deletion of the old checkpoint.
-
-Select a configuration explicitly with `--config /absolute/private/agent-config.json`, or set `WHATSAPP_AGENT_CONFIG` locally. Without either, scripts look for `agent-config.json` beside their source. No real configuration is included here.
-
-## Two agents, one acknowledgment owner
-
-By default the collector is an **observer**. It can inspect an existing pending batch but does not create batches, acknowledge, initialize state, or advance a cursor:
-
-```sh
-python3 fixed-monitor.py --config /absolute/private/agent-config.json
-```
-
-Only one designated agent/operator uses the configured owner label. For example, with `acknowledgment_owner` set to `primary`:
-
-```sh
-python3 fixed-monitor.py --config /absolute/private/agent-config.json --owner primary --limit 200
-# Review the complete private packet returned above before the next command.
-python3 fixed-monitor.py --config /absolute/private/agent-config.json --owner primary --ack EXACT_BATCH_ID
-```
-
-The owner label is a cooperative operating rule, **not an authentication credential or protection against another process running as the same OS user**. Do not give two independent agents ownership. The file lock serializes operations, but it does not decide who has reviewed a batch. Separate durable consumers are not implemented. An observer with no pending batch waits for the owner; it does not independently query fresh message history.
-
-The first owner run on a genuinely new state uses a bounded recent baseline: at most ten messages per chat, the requested overall limit, and a 24-hour window by default. This is not an exhaustive history import. Never point an existing deployment at a new monitoring directory to obtain a fresh baseline inadvertently.
-
-## Optional local preview payload tool
-
-[tools/preview-payload](tools/preview-payload/README.md) is a separate Go module. Its command fetches public link-preview data and writes a local protobuf payload without account access or sending. Its optional [requiredsend library](tools/preview-payload/requiredsend/README.md) accepts an existing authenticated connected client, requires bounded YouTube metadata and an uploaded thumbnail, and fails before the message send if preview preparation fails. The module is not part of the receiver or collector. The monitoring scripts do not require Go.
-
-For strictly validated YouTube video links, the tool uses the existing system Python to fetch only official metadata and thumbnail resources, with certificate validation, public-address pinning, bounded responses and an owned subprocess deadline. Other links retain the upstream safe Go fetch path. See the tool README for requirements, generic build/run commands, limits and tradeoffs.
-
-Real live metadata/JPEG retrieval and payload generation have passed local qualification. Actual WhatsApp client preview rendering remains unverified. The new send library has been tested with fake upload/send methods, not a real WhatsApp upload or recipient. Building this module does not integrate it into the installed sender, deploy a receiver, or create an analysis job.
-
-For an explicitly authorized future post, the additive [operational preview command](tools/wacli-preview/README.md) calls this pipeline through an existing authenticated client. It requires exclusive store ownership, exact group-name verification and a saved message ID; it does not delegate, retry or replace the receiver. The local command has passed non-sending tests. Real upload and client rendering remain unverified.
-
-## Receiver and operation
-
-See [the runbook](docs/RUNBOOK.md) before deploying or resuming a receiver. `receiver_supervisor.py` uses the same approved follow/download-media/normal-presence settings as the qualified deployment. Starting it is an explicit operational action, separate from reading a batch. `launchagent.py` renders a macOS plist for review; it does not install or load jobs.
-
-The default total allocated-store guard is **5 GiB**, configurable deliberately through `storage_limit_bytes`. It is a sampled safety limit, not a filesystem quota. An operator can explicitly set `"storage_limit_bytes": null` to remove the app cap and skip its recursive store counts. The host can still run out of disk space; monitor free space independently in uncapped mode. Authentication failures, operator pauses, security failures, persistent halts, storage exhaustion, and real counter timeouts fail closed. No data is automatically deleted. A genuine safety halt is not silently cleared by a retry.
-
-Sleep, shutdown, logout and network loss can interrupt receipt. A user LaunchAgent is not a guarantee of uninterrupted monitoring. Continuous receipt and periodic agent analysis are different activities; this project creates neither a cloud endpoint nor a recurring analysis job.
-
-## Handover and security
-
-- [Copy-paste handover template](docs/HANDOVER.md)
-- [Operator runbook and recovery limits](docs/RUNBOOK.md)
-- [Privacy, security and publication boundary](SECURITY.md)
-
-This repository contains only reusable code, documentation and synthetic fixtures. Local deployment appendices, real allowlists, message packets, account databases, media, credentials and logs must remain outside the checkout and Git history.
-
-## Licensing
-
-The original WhatsApp Agent and plugin code is available under the [MIT License](LICENSE). The monitor uses wacli as a separate external dependency under its [upstream MIT license](https://github.com/openclaw/wacli/blob/v0.20.0/LICENSE). The optional preview tool vendors two unmodified upstream preview source/test files under that license; their attribution and pinned provenance are retained in [UPSTREAM-LICENSE](tools/preview-payload/UPSTREAM-LICENSE) and [UPSTREAM.md](tools/preview-payload/UPSTREAM.md). No wacli binary is included.
-
-## Read-only MCP plugin for Codex and Claude Code
-
-This repository packages Wand (`wand-whatsapp-agent`) as a native, opt-in plugin for both hosts. Its `search` and `catch_up` tools read bounded excerpts from the receiver's local store using the pinned allowlist. Continue a page within the same plugin session. The collector keeps its own checkpoint, and the existing agent handles pairing, scheduled alerts, and authorized sending.
-
-Set `WHATSAPP_AGENT_CONFIG` to the absolute path of your private config outside the checkout when launching the host. Follow the [setup and removal guide](help/PLUGINS.md).
+Wand is [MIT licensed](LICENSE). wacli is a separate [MIT-licensed upstream dependency](https://github.com/openclaw/wacli/blob/v0.20.0/LICENSE), not bundled here. WhatsApp is a trademark of its owner. This is an independent project, not an official WhatsApp integration.
