@@ -1,6 +1,6 @@
 # Wand plugin for Codex and Claude Code
 
-Activate Wand (`wand-whatsapp-agent`) in either host to search or catch up on approved chats from the existing local store. Pairing, scheduled alerts, and authorized sending stay in the current agent.
+Activate Wand (`wand-whatsapp-agent`) in either host to search or catch up on approved chats from the existing local store. The published marketplace v0.2.0 is read-only. Pairing and scheduled alerts stay outside the plugin.
 
 ## Install from the Ālo Labs marketplace
 
@@ -16,7 +16,7 @@ codex plugin add wand-whatsapp-agent@alo-labs-codex
 /plugin install wand-whatsapp-agent@alo-labs
 ```
 
-The plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, send messages, or reply autonomously. Keep every real account file outside the checkout.
+The marketplace plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, send messages, or reply autonomously. Keep every real account file outside the checkout.
 
 **Switching from WhatsApp Read v0.1.0?** The old `whatsapp-read` listing was removed and existing installs do not auto-upgrade to Wand. Uninstall or disable the old plugin before enabling Wand to avoid duplicate tool registrations. Reuse your existing private configuration; you do not need to pair again.
 
@@ -58,6 +58,10 @@ codex plugin add wand-whatsapp-agent@whatsapp-agent-local
 ```
 
 Codex runs the server from its plugin cache and inherits `WHATSAPP_AGENT_CONFIG` from the launching shell. The marketplace install and both tool calls were tested through Codex against a synthetic store.
+
+## Codex-only group text (current source, not in marketplace v0.2.0)
+
+This checkout can optionally expose `send_group_text` and `group_text_status` in Codex with the [guarded group-only receiver and independent owner signer](../tools/wacli-group-text/README.md). It is off by default. Each send requires a separately owner-signed approval for the exact text and verified group; full preview is the default. No autonomous replies, automatic retries, or generic sending are available. Claude Code stays read-only, including when using the same local configuration.
 
 ## What to expect
 

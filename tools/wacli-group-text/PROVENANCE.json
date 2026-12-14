@@ -2,7 +2,7 @@
   "wand_base_commit": "456ce0eb97e7d22da5f9df2cad730ac9923737c5",
   "upstream_commit": "a4f23eef7395473931e3a44c93eacd6ebebdc313",
   "guarded_overlay_sha256": "c25ec95eb8dccfee6807c2b316edeb883f5e1a45896542b2b35f000731f5cd67",
-  "group_overlay_sha256": "9c10960fe1891a87b4b0e8820d0c6170641742f29b0cdae4cdadf0150735eb44",
+  "group_overlay_sha256": "cd1158dbd6dcbd96c3122202a97d798ad9847e1fe7bfcbdfda782fb719139981",
   "guarded_base_sha256": {
     "cmd/wacli/root.go": "e0c44d3c72b73fbe6dbf2c4cf65925cb02615ffbefeab900347ac5f18041164f",
     "cmd/wacli/wand_receiver_csv.go": "b4f865a42c4ed9485d5b9151a39922a1a2a97a22173da65a346c153accc58355",

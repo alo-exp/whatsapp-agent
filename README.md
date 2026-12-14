@@ -11,7 +11,7 @@
 | Review older messages retained locally | [Wand archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) from the current source checkout; not included in the v0.2.0 marketplace release |
 | Review incoming messages in batches | [Local monitor](docs/REFERENCE.md), with one designated reviewer |
 
-**The standard plugin is read-only.** It does not pair devices, send or reply to messages, schedule alerts, or change the collector’s cursor. Sending is a separate operator-approved workflow, not an MCP tool.
+**Marketplace v0.2.0 and Claude Code are read-only.** The default plugin does not pair devices, send or reply to messages, schedule alerts, or change the collector’s cursor. The current source has an [experimental, Codex-only group-text option](tools/wacli-group-text/README.md). It is off by default, requires the dedicated guarded receiver and a separate owner signature for each exact message, and has been tested only with synthetic fixtures. It is not available in marketplace v0.2.0 and cannot reply autonomously.
 
 ## Quick start
 

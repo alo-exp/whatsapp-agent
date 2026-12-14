@@ -340,7 +340,7 @@ def main():
                         payload = fn(args)
                     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
                         _send({"jsonrpc": "2.0", "id": rid, "result": _tool_error(
-                            "No verified matching owner approval, receipt, or guarded receiver. Do not retry an uncertain operation.")})
+                            "No verified matching owner approval, receipt, or guarded receiver. Check status. Do not retry this approval; any new attempt requires fresh owner approval.")})
                         continue
                     _send({"jsonrpc": "2.0", "id": rid, "result": _tool_result(payload)})
                     continue

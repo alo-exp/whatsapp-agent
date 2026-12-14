@@ -39,3 +39,16 @@ class GroupTextMCPTests(unittest.TestCase):
         manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_bytes())
         entry = manifest["mcpServers"]["whatsapp-read"]
         self.assertIn("--read-only", entry["args"])
+
+    def test_unadmitted_receipt_does_not_claim_approval_was_spent(self):
+        from wand_group_text import _valid_receipt
+        approval_id, digest = "b" * 32, "a" * 64
+        for code in ("authority_revoked", "journal_unverified"):
+            with self.subTest(code=code):
+                actual = _valid_receipt({
+                    "status": "not_admitted", "code": code,
+                    "approval_id": approval_id, "approval_sha256": digest,
+                }, approval_id, approval_sha=digest)
+                self.assertEqual(actual["status"], "not_admitted")
+                self.assertEqual(actual["code"], code)
+                self.assertIn("fresh owner approval", actual["meaning"])
