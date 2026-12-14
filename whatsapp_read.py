@@ -273,6 +273,8 @@ def _err_obj(rid, code, message):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
 def _group_extension():
+    if "--read-only" in sys.argv[1:]:
+        return None
     try:
         import wand_group_text
     except ImportError:

@@ -10,12 +10,45 @@ index 90ad37b..1b5fbec 100644
  
  	rootCmd.SetArgs(args)
  	if err := rootCmd.Execute(); err != nil {
+diff --git a/cmd/wacli/sync.go b/cmd/wacli/sync.go
+index d655d4c..2c2ce82 100644
+--- a/cmd/wacli/sync.go
++++ b/cmd/wacli/sync.go
+@@ -28,7 +28,7 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 	var webhookAllowPrivate bool
+ 	var webhookEventsFlag string
+ 	var sendSpacingFlag string
+-	var wandCSVPolicyFD, wandCSVJournalFD int
++	var wandCSVPolicyFD, wandCSVJournalFD, wandAuthorityFD int
+ 	var wandCSVMonitoring string
+ 	var storage syncStorageLimitFlags
+ 
+@@ -71,7 +71,7 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 			if once || !follow || !filepath.IsAbs(flags.storeDir) || flags.account != "" {
+ 				return fmt.Errorf("guarded candidate sync requires follow mode and an explicit single paired store")
+ 			}
+-			guardedPolicy, err := loadWandReceiverPolicy(wandCSVPolicyFD, wandCSVJournalFD, wandCSVMonitoring, flags.storeDir, sendSpacing)
++			guardedPolicy, err := loadWandReceiverPolicy(wandCSVPolicyFD, wandCSVJournalFD, wandAuthorityFD, wandCSVMonitoring, flags.storeDir, sendSpacing)
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -141,8 +141,9 @@ func newSyncCmd(flags *rootFlags) *cobra.Command {
+ 	cmd.Flags().StringVar(&presenceModeFlag, "presence-mode", string(appPkg.SyncPresenceModeNormal), "global sync presence behavior: normal or quiet")
+ 	cmd.Flags().IntVar(&wandCSVPolicyFD, "wand-guarded-csv-policy-fd", 0, "supervisor-pinned guarded policy descriptor")
+ 	cmd.Flags().IntVar(&wandCSVJournalFD, "wand-guarded-csv-journal-fd", 0, "supervisor-pinned monitoring journal descriptor")
++	cmd.Flags().IntVar(&wandAuthorityFD, "wand-guarded-authority-fd", 0, "supervisor-pinned current owner authority descriptor")
+ 	cmd.Flags().StringVar(&wandCSVMonitoring, "wand-guarded-csv-monitoring-dir", "", "canonical monitoring directory from the receiver settings")
+-	for _, flag := range []string{"wand-guarded-csv-policy-fd", "wand-guarded-csv-journal-fd", "wand-guarded-csv-monitoring-dir"} {
++	for _, flag := range []string{"wand-guarded-csv-policy-fd", "wand-guarded-csv-journal-fd", "wand-guarded-csv-monitoring-dir", "wand-guarded-authority-fd"} {
+ 		_ = cmd.Flags().MarkHidden(flag)
+ 	}
+ 	cmd.Flags().StringVar(&sendSpacingFlag, "send-spacing", "", "pace delegated sends in follow mode by a fixed duration or random min-max range (e.g. 2s or 500ms-5s; default: disabled)")
 diff --git a/cmd/wacli/wand_group_text.go b/cmd/wacli/wand_group_text.go
 new file mode 100644
-index 0000000..f9daa73
+index 0000000..098f860
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text.go
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,368 @@
 +package main
 +
 +import (
@@ -54,8 +87,9 @@ index 0000000..f9daa73
 +}
 +
 +type wandGroupPolicy struct {
-+	ScopeSHA string            `json:"scope_sha256"`
-+	Groups   []wandPinnedGroup `json:"groups"`
++	ScopeSHA       string            `json:"scope_sha256"`
++	Groups         []wandPinnedGroup `json:"groups"`
++	AllowNoPreview bool              `json:"allow_no_preview,omitempty"`
 +}
 +
 +type wandTextApproval struct {
@@ -65,11 +99,13 @@ index 0000000..f9daa73
 +	Store              string `json:"store"`
 +	Account            string `json:"account"`
 +	ScopeSHA           string `json:"scope_sha256"`
++	AuthoritySHA       string `json:"authority_sha256"`
 +	GroupName          string `json:"group_name"`
 +	GroupJID           string `json:"group_jid"`
 +	ParticipantVersion string `json:"participant_version_id"`
 +	TextSHA            string `json:"text_sha256"`
 +	ExpiresAt          int64  `json:"expires_at"`
++	ConsentMode        string `json:"consent_mode"`
 +}
 +
 +type wandTextRequest struct {
@@ -95,6 +131,8 @@ index 0000000..f9daa73
 +	GroupName          string `json:"group_name,omitempty"`
 +	GroupJID           string `json:"group_jid,omitempty"`
 +	ParticipantVersion string `json:"participant_version_id,omitempty"`
++	AuthoritySHA       string `json:"authority_sha256,omitempty"`
++	AllowNoPreview     bool   `json:"allow_no_preview"`
 +}
 +
 +type wandTextSender func(context.Context, wandTextApproval, string, func() error) wandTextResult
@@ -104,21 +142,22 @@ index 0000000..f9daa73
 +	return strings.TrimSpace(cases.Fold().String(norm.NFKC.String(name)))
 +}
 +
-+func wandParseGroupPolicy(raw []byte) (map[string]string, string, error) {
++func wandParseGroupPolicy(raw []byte) (map[string]string, string, bool, error) {
 +	var doc wandGroupPolicy
 +	if wandDecodeFlat(raw, &doc) != nil || !wandOpaqueHash.MatchString(doc.ScopeSHA) || len(doc.Groups) < 1 || len(doc.Groups) > 32 {
-+		return nil, "", errors.New("invalid guarded group policy")
++		return nil, "", false, errors.New("invalid guarded group policy")
 +	}
 +	groups := make(map[string]string)
 +	names := make(map[string]bool)
 +	peers := make(map[string]bool)
 +	// Verify exact key set of each nested group, including duplicate detection.
 +	var strict struct {
-+		ScopeSHA string            `json:"scope_sha256"`
-+		Groups   []json.RawMessage `json:"groups"`
++		ScopeSHA       string            `json:"scope_sha256"`
++		Groups         []json.RawMessage `json:"groups"`
++		AllowNoPreview bool              `json:"allow_no_preview,omitempty"`
 +	}
 +	if wandDecodeFlat(raw, &strict) != nil || len(strict.Groups) != len(doc.Groups) {
-+		return nil, "", errors.New("ambiguous guarded group policy")
++		return nil, "", false, errors.New("ambiguous guarded group policy")
 +	}
 +	for i, group := range doc.Groups {
 +		var verified wandPinnedGroup
@@ -126,17 +165,17 @@ index 0000000..f9daa73
 +		if wandDecodeFlat(strict.Groups[i], &verified) != nil || verified != group ||
 +			!wandGroupJID.MatchString(group.JID) || !utf8.ValidString(group.Name) || len(group.Name) > 160 || key == "" ||
 +			names[key] || peers[group.JID] || strings.IndexFunc(group.Name, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
-+			return nil, "", errors.New("ambiguous guarded group title or JID")
++			return nil, "", false, errors.New("ambiguous guarded group title or JID")
 +		}
 +		names[key], peers[group.JID] = true, true
 +		groups[group.Name] = group.JID
 +	}
-+	return groups, doc.ScopeSHA, nil
++	return groups, doc.ScopeSHA, doc.AllowNoPreview, nil
 +}
 +
 +func wandValidateText(cfg wandReceiverPolicy, req wandTextRequest) (wandTextApproval, error) {
 +	var a wandTextApproval
-+	if cfg.sendGroup == nil || len(cfg.groups) == 0 || len(cfg.publicKey) != ed25519.PublicKeySize || len(req.Approval) > 4096 ||
++	if cfg.sendGroup == nil || cfg.authority == nil || len(cfg.groups) == 0 || len(cfg.publicKey) != ed25519.PublicKeySize || len(req.Approval) > 4096 ||
 +		wandDecodeFlat(req.Approval, &a) != nil || len(req.Signature) != ed25519.SignatureSize ||
 +		!ed25519.Verify(cfg.publicKey, req.Approval, req.Signature) {
 +		return a, errors.New("approval_invalid")
@@ -144,11 +183,11 @@ index 0000000..f9daa73
 +	now := time.Now()
 +	due := time.Unix(a.ExpiresAt, 0)
 +	if a.Version != 1 || a.Operation != "wand-owner-group-text-v1" || !wandGroupApprovalID.MatchString(a.ApprovalID) ||
-+		a.Store != cfg.store || a.Account != cfg.account || a.ScopeSHA != cfg.scopeSHA || cfg.groups[a.GroupName] != a.GroupJID ||
++		a.Store != cfg.store || a.Account != cfg.account || a.ScopeSHA != cfg.scopeSHA || a.AuthoritySHA != cfg.authority.epoch || cfg.groups[a.GroupName] != a.GroupJID ||
 +		!wandGroupJID.MatchString(a.GroupJID) || !wandGroupVersion.MatchString(a.ParticipantVersion) ||
 +		!due.After(now) || due.After(now.Add(20*time.Minute)) || len(req.Text) > wandGroupTextMax ||
 +		!utf8.ValidString(req.Text) || strings.TrimSpace(req.Text) == "" || strings.ContainsRune(req.Text, 0) ||
-+		a.TextSHA != wandDigest([]byte(req.Text)) {
++		a.TextSHA != wandDigest([]byte(req.Text)) || (a.ConsentMode != "full_preview" && (a.ConsentMode != "no_preview" || !cfg.allowGroupNoPreview)) {
 +		return a, errors.New("approval_scope_or_payload")
 +	}
 +	return a, nil
@@ -168,6 +207,9 @@ index 0000000..f9daa73
 +	proofHash := wandDigest(req.Approval)
 +	result := func(state, code string) wandTextResult {
 +		return wandTextResult{Status: state, Code: code, ApprovalID: a.ApprovalID, ApprovalSHA: proofHash}
++	}
++	if !cfg.authority.current(true) {
++		return result("not_uploaded", "authority_revoked")
 +	}
 +	if !wandGate(cfg) || parent.Err() != nil {
 +		return result("not_uploaded", "local_guard")
@@ -278,6 +320,7 @@ index 0000000..f9daa73
 +		ctx, cancel := context.WithCancel(ctx)
 +		defer cancel()
 +		wa := a.WA()
++		go cfg.authority.watch(ctx, cancel)
 +		handler := wa.AddEventHandler(func(evt any) {
 +			switch event := evt.(type) {
 +			case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure:
@@ -306,7 +349,7 @@ index 0000000..f9daa73
 +		if pacer.enabled() {
 +			defer pacer.record()
 +		}
-+		if ctx.Err() != nil {
++		if ctx.Err() != nil || !wandGate(cfg) {
 +			return wandTextResult{Status: "uncertain", Code: "transport_uncertain"}
 +		}
 +		id, err := wa.SendText(ctx, to, text)
@@ -328,8 +371,8 @@ index 0000000..f9daa73
 +		if err != nil {
 +			return wandGroupReview{Status: "unverified"}
 +		}
-+		return wandGroupReview{Status: "verified", Store: cfg.store, Account: cfg.account, ScopeSHA: cfg.scopeSHA,
-+			GroupName: name, GroupJID: jid, ParticipantVersion: info.ParticipantVersionID}
++		return wandGroupReview{Status: "verified", Store: cfg.store, Account: cfg.account, ScopeSHA: cfg.scopeSHA, AuthoritySHA: cfg.authority.epoch,
++			GroupName: name, GroupJID: jid, ParticipantVersion: info.ParticipantVersionID, AllowNoPreview: cfg.allowGroupNoPreview}
 +	}
 +	return send, inspect
 +}
@@ -365,7 +408,7 @@ index 0000000..f9daa73
 +			raw, err := io.ReadAll(io.LimitReader(conn, 4097))
 +			var result wandGroupReview
 +			if err != nil || len(raw) > 4096 || wandDecodeFlat(raw, &result) != nil || result.Status != "verified" || result.GroupName != name ||
-+				!wandGroupJID.MatchString(result.GroupJID) || !wandGroupVersion.MatchString(result.ParticipantVersion) {
++				!wandGroupJID.MatchString(result.GroupJID) || !wandGroupVersion.MatchString(result.ParticipantVersion) || !wandOpaqueHash.MatchString(result.AuthoritySHA) {
 +				return errors.New("group identity could not be verified")
 +			}
 +			return out.WriteJSON(os.Stdout, result)
@@ -376,10 +419,10 @@ index 0000000..f9daa73
 +}
 diff --git a/cmd/wacli/wand_group_text_mcp_test.go b/cmd/wacli/wand_group_text_mcp_test.go
 new file mode 100644
-index 0000000..3a33abd
+index 0000000..29105b1
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text_mcp_test.go
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,224 @@
 +package main
 +
 +import (
@@ -455,11 +498,6 @@ index 0000000..3a33abd
 +		}
 +		return wandTextResult{Status: "accepted", ID: "SYNTHETIC334"}
 +	}
-+	stop, err := startWandCSVReceiver(context.Background(), cfg, nil)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer stop()
 +	policy, err := json.Marshal(map[string]any{"operator_public_key": hex.EncodeToString(pub),
 +		"journal_directory": journal, "journal_device": int64(inode.Dev), "journal_inode": uint64(inode.Ino),
 +		"account": account, "to": "", "group_text": wandGroupPolicy{ScopeSHA: cfg.scopeSHA, Groups: []wandPinnedGroup{{JID: group, Name: name}}}})
@@ -483,10 +521,17 @@ index 0000000..3a33abd
 +	write(filepath.Join(dir, "scope"), scope)
 +	write(filepath.Join(dir, "policy"), policy)
 +	write(path, config)
++	authority, _ := wandAuthorityFixture(t, path, filepath.Join(dir, "policy"), filepath.Join(dir, "scope"))
++	cfg.authority = authority
++	stop, err := startWandCSVReceiver(context.Background(), cfg, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stop()
 +	sign := func(id, body, memberVersion string, correct bool) {
 +		t.Helper()
-+		a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ApprovalID: id, Store: store, Account: account,
-+			GroupName: name, GroupJID: group, ParticipantVersion: memberVersion, ScopeSHA: cfg.scopeSHA,
++		a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ConsentMode: "full_preview", ApprovalID: id, Store: store, Account: account,
++			GroupName: name, GroupJID: group, ParticipantVersion: memberVersion, ScopeSHA: cfg.scopeSHA, AuthoritySHA: authority.epoch,
 +			TextSHA: wandDigest([]byte(body)), ExpiresAt: timeNowApproval()}
 +		raw, err := json.Marshal(a)
 +		if err != nil {
@@ -578,6 +623,24 @@ index 0000000..3a33abd
 +			t.Fatalf("request %d lacks %s: %s", i, needed, result(i))
 +		}
 +	}
++	manifest, err = os.ReadFile(filepath.Join(project, ".claude-plugin", "plugin.json"))
++	if err != nil || json.Unmarshal(manifest, &m) != nil {
++		t.Fatal("invalid shipped Claude MCP entry")
++	}
++	claude := m.Servers["whatsapp-read"]
++	args := make([]string, 0, len(claude.Args))
++	for _, arg := range claude.Args {
++		args = append(args, strings.ReplaceAll(arg, "${CLAUDE_PLUGIN_ROOT}", project))
++	}
++	readOnly := exec.Command(claude.Command, args...)
++	readOnly.Dir = project
++	readOnly.Env = []string{"PATH=" + os.Getenv("PATH"), "WHATSAPP_AGENT_CONFIG=" + path}
++	readOnly.Stdin = strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
++	list, err := readOnly.Output()
++	if err != nil || strings.Contains(string(list), "send_group_text") || !strings.Contains(string(list), "search") {
++		t.Fatalf("Claude entry did not stay read-only: %s %v", list, err)
++	}
++
 +	if sends.Load() != 2 {
 +		t.Fatalf("transport got %d operations, want two", sends.Load())
 +	}
@@ -586,10 +649,10 @@ index 0000000..3a33abd
 +func timeNowApproval() int64 { return time.Now().Add(time.Minute).Unix() }
 diff --git a/cmd/wacli/wand_group_text_test.go b/cmd/wacli/wand_group_text_test.go
 new file mode 100644
-index 0000000..4bab61c
+index 0000000..4e6a9c7
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text_test.go
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,113 @@
 +package main
 +
 +import (
@@ -653,12 +716,13 @@ index 0000000..4bab61c
 +	if err != nil {
 +		t.Fatal(err)
 +	}
++	authority, _ := wandWriteAuthorityFixture(t, dir)
 +	const group = "123456789001@g.us"
 +	body := "Synthetic release link\nhttps://example.org/synthetic"
 +	cfg := wandReceiverPolicy{dir: dir, journal: fd, store: "/synthetic", account: "15550000001@s.whatsapp.net",
-+		publicKey: pub, groups: map[string]string{"Synthetic Group": group}, scopeSHA: strings.Repeat("a", 64)}
-+	a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ApprovalID: strings.Repeat("b", 32),
-+		Store: cfg.store, Account: cfg.account, GroupJID: group, GroupName: "Synthetic Group", ScopeSHA: cfg.scopeSHA,
++		publicKey: pub, groups: map[string]string{"Synthetic Group": group}, scopeSHA: authority.scopeSHA(), authority: authority}
++	a := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ConsentMode: "full_preview", ApprovalID: strings.Repeat("b", 32),
++		Store: cfg.store, Account: cfg.account, GroupJID: group, GroupName: "Synthetic Group", ScopeSHA: cfg.scopeSHA, AuthoritySHA: authority.epoch,
 +		ParticipantVersion: "SYNTHETIC_A", TextSHA: wandDigest([]byte(body)), ExpiresAt: time.Now().Add(time.Minute).Unix()}
 +	req := func(a wandTextApproval) wandTextRequest {
 +		bytes, err := json.Marshal(a)
@@ -702,11 +766,513 @@ index 0000000..4bab61c
 +		t.Fatal("no terminal by approval ID")
 +	}
 +}
+diff --git a/cmd/wacli/wand_guarded_authority.go b/cmd/wacli/wand_guarded_authority.go
+new file mode 100644
+index 0000000..fcde379
+--- /dev/null
++++ b/cmd/wacli/wand_guarded_authority.go
+@@ -0,0 +1,161 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++type wandAuthorityFile struct {
++	Kind    string `json:"kind"`
++	Path    string `json:"path"`
++	SHA     string `json:"sha256"`
++	Device  uint64 `json:"device"`
++	Inode   uint64 `json:"inode"`
++	Size    int64  `json:"size"`
++	MtimeNS int64  `json:"mtime_ns"`
++	CtimeNS int64  `json:"ctime_ns"`
++}
++
++type wandAuthority struct {
++	epoch   string
++	files   []wandAuthorityFile
++	revoked atomic.Bool
++}
++
++func wandAuthorityLimit(kind string) int64 {
++	switch kind {
++	case "config":
++		return 64 * 1024
++	case "policy":
++		return 4096
++	case "allowlist":
++		return 1024 * 1024
++	}
++	return 0
++}
++
++func loadWandAuthority(fd int, policySHA string) (*wandAuthority, error) {
++	if fd < 3 {
++		return nil, errors.New("missing supervised live authority descriptor")
++	}
++	f := os.NewFile(uintptr(fd), "guarded-authority-snapshot")
++	if f == nil {
++		return nil, errors.New("missing supervised live authority descriptor")
++	}
++	defer f.Close()
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() || !wandOwn(info) || info.Mode().Perm()&0077 != 0 ||
++		info.Size() <= 0 || info.Size() > 16384 {
++		return nil, errors.New("invalid supervised live authority descriptor")
++	}
++	raw, err := io.ReadAll(io.LimitReader(f, 16385))
++	if err != nil || len(raw) > 16384 {
++		return nil, errors.New("invalid supervised live authority descriptor")
++	}
++	var doc struct {
++		Version int                 `json:"version"`
++		Files   []wandAuthorityFile `json:"files"`
++	}
++	if wandDecodeFlat(raw, &doc) != nil || doc.Version != 1 || len(doc.Files) != 3 {
++		return nil, errors.New("invalid supervised live authority snapshot")
++	}
++	seen := make(map[string]bool)
++	paths := make(map[string]bool)
++	for _, p := range doc.Files {
++		if seen[p.Kind] || paths[p.Path] || wandAuthorityLimit(p.Kind) == 0 || !filepath.IsAbs(p.Path) || filepath.Clean(p.Path) != p.Path ||
++			!wandOpaqueHash.MatchString(p.SHA) || p.Size <= 0 || p.Size > wandAuthorityLimit(p.Kind) ||
++			p.Inode == 0 || p.MtimeNS <= 0 || p.CtimeNS <= 0 || p.Kind == "policy" && p.SHA != policySHA {
++			return nil, errors.New("invalid supervised live authority binding")
++		}
++		seen[p.Kind], paths[p.Path] = true, true
++	}
++	a := &wandAuthority{epoch: wandDigest(raw), files: doc.Files}
++	if !a.current(true) {
++		return nil, errors.New("current owner authority differs from its supervised snapshot")
++	}
++	return a, nil
++}
++
++func (p wandAuthorityFile) statMatches(st *unix.Stat_t) bool {
++	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Mode&0077 == 0 && int(st.Uid) == os.Getuid() &&
++		st.Nlink == 1 && uint64(st.Dev) == p.Device && st.Ino == p.Inode && st.Size == p.Size &&
++		st.Mtim.Nano() == p.MtimeNS && st.Ctim.Nano() == p.CtimeNS
++}
++
++func (p wandAuthorityFile) current(bytesToo bool) bool {
++	canonical, err := filepath.EvalSymlinks(p.Path)
++	if err != nil || canonical != p.Path {
++		return false
++	}
++	var named unix.Stat_t
++	if unix.Lstat(p.Path, &named) != nil || !p.statMatches(&named) {
++		return false
++	}
++	if !bytesToo {
++		return true
++	}
++	fd, err := unix.Open(p.Path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		return false
++	}
++	f := os.NewFile(uintptr(fd), "current-owner-authority")
++	defer f.Close()
++	var before, after unix.Stat_t
++	if unix.Fstat(fd, &before) != nil || !p.statMatches(&before) {
++		return false
++	}
++	data, err := io.ReadAll(io.LimitReader(f, wandAuthorityLimit(p.Kind)+1))
++	return err == nil && int64(len(data)) == p.Size && wandDigest(data) == p.SHA &&
++		unix.Fstat(fd, &after) == nil && p.statMatches(&after) && unix.Lstat(p.Path, &named) == nil && p.statMatches(&named)
++}
++
++func (a *wandAuthority) current(bytesToo bool) bool {
++	if a == nil {
++		return false
++	}
++	if a.revoked.Load() {
++		return false
++	}
++	for _, p := range a.files {
++		if !p.current(bytesToo) {
++			a.revoked.Store(true)
++			return false
++		}
++	}
++	return !a.revoked.Load()
++}
++
++func (a *wandAuthority) scopeSHA() string {
++	for _, p := range a.files {
++		if p.Kind == "allowlist" {
++			return p.SHA
++		}
++	}
++	return ""
++}
++
++func (a *wandAuthority) watch(ctx context.Context, revoked func()) {
++	if a == nil {
++		return
++	}
++	timer := time.NewTicker(100 * time.Millisecond)
++	defer timer.Stop()
++	for {
++		if !a.current(false) {
++			revoked()
++			return
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-timer.C:
++		}
++	}
++}
+diff --git a/cmd/wacli/wand_guarded_authority_test.go b/cmd/wacli/wand_guarded_authority_test.go
+new file mode 100644
+index 0000000..cdc6fb9
+--- /dev/null
++++ b/cmd/wacli/wand_guarded_authority_test.go
+@@ -0,0 +1,303 @@
++package main
++
++import (
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"encoding/json"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++func wandAuthorityFixture(t *testing.T, paths ...string) (*wandAuthority, []byte) {
++	t.Helper()
++	files := make([]map[string]any, 0, 3)
++	for i, kind := range []string{"config", "policy", "allowlist"} {
++		p := paths[i]
++		data, err := os.ReadFile(p)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var s unix.Stat_t
++		if err = unix.Lstat(p, &s); err != nil {
++			t.Fatal(err)
++		}
++		files = append(files, map[string]any{"kind": kind, "path": p, "sha256": wandDigest(data),
++			"device": uint64(s.Dev), "inode": s.Ino, "size": s.Size, "mtime_ns": s.Mtim.Nano(), "ctime_ns": s.Ctim.Nano()})
++	}
++	raw, err := json.Marshal(map[string]any{"version": 1, "files": files})
++	if err != nil {
++		t.Fatal(err)
++	}
++	f, err := os.CreateTemp(filepath.Dir(paths[0]), "snapshot")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++	if _, err = f.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = f.Seek(0, io.SeekStart); err != nil {
++		t.Fatal(err)
++	}
++	a, err := loadWandAuthority(dupForGuardedTest(t, f), files[1]["sha256"].(string))
++	if err != nil {
++		t.Fatal(err)
++	}
++	return a, raw
++}
++
++func wandWriteAuthorityFixture(t *testing.T, root string) (*wandAuthority, []string) {
++	t.Helper()
++	paths := []string{filepath.Join(root, "config"), filepath.Join(root, "policy"), filepath.Join(root, "allowlist")}
++	for _, p := range paths {
++		if err := os.WriteFile(p, []byte("synthetic "+filepath.Base(p)), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	a, _ := wandAuthorityFixture(t, paths...)
++	return a, paths
++}
++
++func wandRawGroupIPCFit(t *testing.T, dir string, req wandTextRequest) wandTextResult {
++	t.Helper()
++	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(dir, wandCSVSocket), Net: "unix"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
++	if err = json.NewEncoder(conn).Encode(map[string]wandTextRequest{"group_text": req}); err != nil {
++		t.Fatal(err)
++	}
++	if err = conn.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	var got wandTextResult
++	if err = json.NewDecoder(conn).Decode(&got); err != nil {
++		t.Fatal(err)
++	}
++	return got
++}
++
++func TestWandGroupTextDirectIPCRejectsRevokedAuthority(t *testing.T) {
++	for _, change := range []string{"config opt-out", "policy signer", "allowlist", "restored bytes", "during preparation"} {
++		t.Run(change, func(t *testing.T) {
++			tmp, err := os.MkdirTemp("/tmp", "wrev")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer os.RemoveAll(tmp)
++			dir, err := filepath.EvalSymlinks(tmp)
++			if err != nil {
++				t.Fatal(err)
++			}
++			journal, err := os.Open(dir)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer journal.Close()
++			a, paths := wandWriteAuthorityFixture(t, dir)
++			pub, priv, err := ed25519.GenerateKey(rand.Reader)
++			if err != nil {
++				t.Fatal(err)
++			}
++			cfg := wandReceiverPolicy{dir: dir, journal: journal, store: "/synthetic", account: "15550000001@s.whatsapp.net", publicKey: pub,
++				groups: map[string]string{"Synthetic Group": "123456789001@g.us"}, scopeSHA: a.scopeSHA(), authority: a}
++			var sends atomic.Int32
++			ready := make(chan struct{})
++			proceed := make(chan struct{})
++			cfg.sendGroup = func(ctx context.Context, a wandTextApproval, txt string, begin func() error) wandTextResult {
++				if change == "during preparation" {
++					close(ready)
++					select {
++					case <-proceed:
++					case <-ctx.Done():
++						return wandTextResult{Status: "not_uploaded", Code: "authority_revoked"}
++					}
++				}
++				if err := begin(); err != nil {
++					return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
++				}
++				sends.Add(1)
++				return wandTextResult{Status: "accepted", ID: "SYNTHETIC334"}
++			}
++			stop, err := startWandCSVReceiver(context.Background(), cfg, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer stop()
++			text := "Synthetic standalone direct IPC"
++			consent := wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ConsentMode: "full_preview", ApprovalID: strings.Repeat("a", 32),
++				Store: cfg.store, Account: cfg.account, ScopeSHA: cfg.scopeSHA, AuthoritySHA: a.epoch, GroupJID: "123456789001@g.us",
++				GroupName: "Synthetic Group", ParticipantVersion: "P1", TextSHA: wandDigest([]byte(text)),
++				ExpiresAt: time.Now().Add(time.Minute).Unix()}
++			raw, err := json.Marshal(consent)
++			if err != nil {
++				t.Fatal(err)
++			}
++			req := wandTextRequest{Approval: raw, Signature: ed25519.Sign(priv, raw), Text: text}
++			var reqResult wandTextResult
++			switch change {
++			case "config opt-out":
++				if err = os.Remove(paths[0]); err != nil {
++					t.Fatal(err)
++				}
++			case "policy signer":
++				if err = os.WriteFile(paths[1], []byte("new synthetic signer"), 0600); err != nil {
++					t.Fatal(err)
++				}
++			case "allowlist":
++				if err = os.WriteFile(paths[2], []byte("removed synthetic group"), 0600); err != nil {
++					t.Fatal(err)
++				}
++			case "restored bytes":
++				original, err := os.ReadFile(paths[0])
++				if err != nil {
++					t.Fatal(err)
++				}
++				originalTime, err := os.Stat(paths[0])
++				if err != nil {
++					t.Fatal(err)
++				}
++				time.Sleep(time.Millisecond) // Distinguish ctime even on coarser supported file systems.
++				if err = os.WriteFile(paths[0], []byte("temporarily opted out"), 0600); err != nil {
++					t.Fatal(err)
++				}
++				if err = os.WriteFile(paths[0], original, 0600); err != nil {
++					t.Fatal(err)
++				}
++				if err = os.Chtimes(paths[0], originalTime.ModTime(), originalTime.ModTime()); err != nil {
++					t.Fatal(err)
++				}
++			case "during preparation":
++				got := make(chan wandTextResult, 1)
++				go func() { got <- wandRawGroupIPCFit(t, dir, req) }()
++				select {
++				case <-ready:
++				case <-time.After(2 * time.Second):
++					t.Fatal("preparation did not start")
++				}
++				if err = os.Remove(paths[2]); err != nil {
++					t.Fatal(err)
++				}
++				close(proceed)
++				reqResult = <-got
++			}
++			if change != "during preparation" {
++				reqResult = wandRawGroupIPCFit(t, dir, req)
++			}
++			if reqResult.Status != "not_uploaded" || sends.Load() != 0 {
++				t.Fatalf("revoked direct IPC dispatched: %+v, sends=%d", reqResult, sends.Load())
++			}
++			if change == "restored bytes" {
++				stop()
++				fresh, _ := wandAuthorityFixture(t, paths...)
++				if fresh.epoch == a.epoch {
++					t.Fatal("old signed generation revived after rewrite")
++				}
++				cfg.authority = fresh
++				after, err := startWandCSVReceiver(context.Background(), cfg, nil)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer after()
++				if got := wandRawGroupIPCFit(t, dir, req); got.Status != "not_uploaded" || sends.Load() != 0 {
++					t.Fatalf("fresh supervised generation accepted old signature: %+v", got)
++				}
++			}
++		})
++	}
++}
++
++func TestWandGroupTextNoPreviewIsSeparatelyAuthorizedAndRevoked(t *testing.T) {
++	tmp, err := os.MkdirTemp("/tmp", "wmode")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(tmp)
++	dir, err := filepath.EvalSymlinks(tmp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	journal, err := os.Open(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer journal.Close()
++	authority, files := wandWriteAuthorityFixture(t, dir)
++	pub, priv, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := wandReceiverPolicy{dir: dir, journal: journal, store: "/synthetic", account: "15550000001@s.whatsapp.net", publicKey: pub,
++		groups: map[string]string{"Synthetic Group": "123456789001@g.us"}, scopeSHA: authority.scopeSHA(), authority: authority}
++	var sends atomic.Int32
++	cfg.sendGroup = func(ctx context.Context, a wandTextApproval, txt string, begin func() error) wandTextResult {
++		if err := begin(); err != nil {
++			return wandTextResult{Status: "not_uploaded", Code: "local_guard"}
++		}
++		sends.Add(1)
++		return wandTextResult{Status: "accepted", ID: "SYNTHETIC334"}
++	}
++	request := func(id, text, mode string, a *wandAuthority) wandTextRequest {
++		raw, err := json.Marshal(wandTextApproval{Version: 1, Operation: "wand-owner-group-text-v1", ApprovalID: strings.Repeat(id, 32),
++			Store: cfg.store, Account: cfg.account, ScopeSHA: cfg.scopeSHA, AuthoritySHA: a.epoch, GroupJID: "123456789001@g.us",
++			GroupName: "Synthetic Group", ParticipantVersion: "P1", TextSHA: wandDigest([]byte(text)),
++			ExpiresAt: time.Now().Add(time.Minute).Unix(), ConsentMode: mode})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return wandTextRequest{Approval: raw, Signature: ed25519.Sign(priv, raw), Text: text}
++	}
++	stop, err := startWandCSVReceiver(context.Background(), cfg, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	unseen := request("1", "synthetic not previewed", "no_preview", authority)
++	if got := wandRawGroupIPCFit(t, dir, unseen); got.Status != "not_uploaded" || sends.Load() != 0 {
++		t.Fatalf("default bypass: %+v", got)
++	}
++	missing := request("2", "synthetic fake consent", "", authority)
++	if got := wandRawGroupIPCFit(t, dir, missing); got.Status != "not_uploaded" || sends.Load() != 0 {
++		t.Fatalf("missing mode: %+v", got)
++	}
++	fake := request("3", "synthetic forged", "full_preview", authority)
++	fake.Approval = []byte(strings.Replace(string(fake.Approval), "full_preview", "no_preview", 1))
++	if got := wandRawGroupIPCFit(t, dir, fake); got.Status != "not_uploaded" || sends.Load() != 0 {
++		t.Fatalf("forged mode: %+v", got)
++	}
++	if got := wandRawGroupIPCFit(t, dir, request("4", "synthetic exact preview", "full_preview", authority)); got.Status != "accepted" || sends.Load() != 1 {
++		t.Fatalf("default preview refused: %+v", got)
++	}
++	stop()
++
++	if err = os.WriteFile(files[1], []byte(`{"allow_no_preview":true}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	enabled, _ := wandAuthorityFixture(t, files...)
++	cfg.authority, cfg.allowGroupNoPreview = enabled, true
++	stop, err = startWandCSVReceiver(context.Background(), cfg, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stop()
++	if got := wandRawGroupIPCFit(t, dir, request("5", "synthetic owner approved unseen", "no_preview", enabled)); got.Status != "accepted" || sends.Load() != 2 {
++		t.Fatalf("signed opt-in absent: %+v", got)
++	}
++	old := request("6", "synthetic pending opt-out", "no_preview", enabled)
++	if err = os.WriteFile(files[1], []byte(`{"allow_no_preview":false}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if got := wandRawGroupIPCFit(t, dir, old); got.Code != "authority_revoked" || sends.Load() != 2 {
++		t.Fatalf("revoked no-preview dispatched: %+v", got)
++	}
++}
 diff --git a/cmd/wacli/wand_receiver_csv.go b/cmd/wacli/wand_receiver_csv.go
-index c7aac52..92f6508 100644
+index c7aac52..ea1b13c 100644
 --- a/cmd/wacli/wand_receiver_csv.go
 +++ b/cmd/wacli/wand_receiver_csv.go
-@@ -51,11 +51,13 @@ type wandCSVConsent struct {
+@@ -37,25 +37,28 @@ var wandFilename = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,70}\.csv$`)
+ var wandMessageID = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+ 
+ type wandCSVConsent struct {
+-	Version    int             `json:"version"`
+-	Operation  string          `json:"operation"`
+-	Store      string          `json:"store"`
+-	Account    string          `json:"account"`
+-	To         string          `json:"to"`
+-	LID        string          `json:"lid"`
+-	Filename   string          `json:"filename"`
+-	PayloadSHA string          `json:"payload_sha256"`
+-	CaptionSHA string          `json:"caption_sha256"`
+-	ExpiresAt  int64           `json:"expires_at"`
+-	Recovery   json.RawMessage `json:"recovery,omitempty"`
++	Version      int             `json:"version"`
++	Operation    string          `json:"operation"`
++	Store        string          `json:"store"`
++	Account      string          `json:"account"`
++	To           string          `json:"to"`
++	LID          string          `json:"lid"`
++	Filename     string          `json:"filename"`
++	PayloadSHA   string          `json:"payload_sha256"`
++	CaptionSHA   string          `json:"caption_sha256"`
++	ExpiresAt    int64           `json:"expires_at"`
++	Recovery     json.RawMessage `json:"recovery,omitempty"`
++	AuthoritySHA string          `json:"authority_sha256,omitempty"`
  }
  
  type wandCSVRequest struct {
@@ -725,7 +1291,7 @@ index c7aac52..92f6508 100644
  }
  
  type wandCSVResult struct {
-@@ -71,6 +73,10 @@ type wandReceiverPolicy struct {
+@@ -71,6 +74,12 @@ type wandReceiverPolicy struct {
  	publicKey               ed25519.PublicKey
  	spacing                 sendSpacing
  	journal                 *os.File
@@ -733,10 +1299,30 @@ index c7aac52..92f6508 100644
 +	scopeSHA                string
 +	sendGroup               wandTextSender
 +	inspectGroup            wandGroupInspector
++	authority               *wandAuthority
++	allowGroupNoPreview     bool
  }
  
  type wandCSVExecutor func(context.Context, wandCSVConsent, wandCSVRequest, func() error) wandCSVResult
-@@ -342,7 +348,7 @@ func wandExecute(ctx context.Context, cfg wandReceiverPolicy, req wandCSVRequest
+@@ -200,7 +209,7 @@ func wandValidateConsent(cfg wandReceiverPolicy, req wandCSVRequest, now time.Ti
+ 	if a.Version != 1 || a.Operation != "wand-receiver-csv" || a.Store != cfg.store || a.Account != cfg.account ||
+ 		a.To != cfg.to || a.To == a.Account || !strictPN.MatchString(a.To) || !strictLID.MatchString(a.LID) ||
+ 		!due.After(now) || due.After(now.Add(20*time.Minute)) || !wandFilename.MatchString(a.Filename) ||
+-		a.PayloadSHA != wandDigest(req.Payload) || a.CaptionSHA != wandDigest([]byte(req.Caption)) ||
++		(cfg.authority != nil && a.AuthoritySHA != cfg.authority.epoch) || a.PayloadSHA != wandDigest(req.Payload) || a.CaptionSHA != wandDigest([]byte(req.Caption)) ||
+ 		len(req.Caption) > 1000 || !utf8.ValidString(req.Caption) || strings.TrimSpace(req.Caption) == "" ||
+ 		strings.ContainsRune(req.Caption, 0) || !wandCSVSafe(req.Payload) {
+ 		return a, errors.New("approval_scope_or_payload")
+@@ -269,7 +278,7 @@ func wandJournalAbsent(cfg wandReceiverPolicy, name string) bool {
+ }
+ 
+ func wandGate(cfg wandReceiverPolicy) bool {
+-	if !wandCurrentJournal(cfg) {
++	if !wandCurrentJournal(cfg) || (cfg.authority != nil && !cfg.authority.current(true)) {
+ 		return false
+ 	}
+ 	for _, marker := range []string{"PAUSED-FOR-RESTART", "RECEIVER-SUPERVISOR-HALTED.json", ".send.sock"} {
+@@ -342,7 +351,7 @@ func wandExecute(ctx context.Context, cfg wandReceiverPolicy, req wandCSVRequest
  }
  
  func startWandCSVReceiver(parent context.Context, cfg wandReceiverPolicy, execute wandCSVExecutor) (func(), error) {
@@ -745,7 +1331,7 @@ index c7aac52..92f6508 100644
  		cfg.account == cfg.to || !filepath.IsAbs(cfg.store) || !wandCurrentJournal(cfg) {
  		return nil, errors.New("invalid guarded receiver policy")
  	}
-@@ -391,7 +397,24 @@ func wandHandleReceiver(parent context.Context, conn *net.UnixConn, cfg wandRece
+@@ -391,7 +400,24 @@ func wandHandleReceiver(parent context.Context, conn *net.UnixConn, cfg wandRece
  	if err == nil && len(raw) <= wandCSVWireMax && ctx.Err() == nil {
  		var req wandCSVRequest
  		if wandDecodeFlat(raw, &req) == nil {
@@ -771,9 +1357,12 @@ index c7aac52..92f6508 100644
  		}
  	}
  	_ = json.NewEncoder(conn).Encode(result)
-@@ -437,15 +460,16 @@ func requestWandCSV(ctx context.Context, dir string, req wandCSVRequest) (wandCS
+@@ -435,17 +461,18 @@ func requestWandCSV(ctx context.Context, dir string, req wandCSVRequest) (wandCS
+ 	return result, nil
+ }
  
- func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, spacing sendSpacing) (wandReceiverPolicy, error) {
+-func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, spacing sendSpacing) (wandReceiverPolicy, error) {
++func loadWandReceiverPolicy(policyFD, journalFD, authorityFD int, monitoring, store string, spacing sendSpacing) (wandReceiverPolicy, error) {
  	var doc struct {
 -		PublicKey string `json:"operator_public_key"`
 -		Directory string `json:"journal_directory"`
@@ -791,11 +1380,11 @@ index c7aac52..92f6508 100644
  	}
  	var cfg wandReceiverPolicy
 -	if policyFD < 3 || journalFD < 3 || policyFD == journalFD || !filepath.IsAbs(monitoring) || os.Getenv("WACLI_MEDIA_ROOTS") != "" {
-+	if policyFD < 3 || journalFD < 3 || policyFD == journalFD || !filepath.IsAbs(monitoring) {
++	if policyFD < 3 || journalFD < 3 || authorityFD < 3 || policyFD == journalFD || authorityFD == policyFD || authorityFD == journalFD || !filepath.IsAbs(monitoring) {
  		return cfg, errors.New("guarded receiver requires prevalidated supervisor descriptors and supported media policy")
  	}
  	policy := os.NewFile(uintptr(policyFD), "guarded-csv-policy")
-@@ -469,6 +493,9 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+@@ -469,6 +496,9 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
  	if err != nil || len(raw) > 4096 || wandDecodeFlat(raw, &doc) != nil {
  		return cfg, errors.New("invalid guarded receiver policy snapshot")
  	}
@@ -805,21 +1394,29 @@ index c7aac52..92f6508 100644
  	key, err := hex.DecodeString(doc.PublicKey)
  	canonical, storeErr := filepath.EvalSymlinks(store)
  	if err != nil || len(key) != ed25519.PublicKeySize || storeErr != nil || wandPrivateDir(canonical) != nil {
-@@ -481,6 +508,13 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+@@ -481,6 +511,21 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
  	}
  	cfg = wandReceiverPolicy{dir: monitoring, store: canonical, account: doc.Account, to: doc.To,
  		publicKey: ed25519.PublicKey(key), spacing: spacing, journal: journal}
 +	if len(doc.GroupText) > 0 {
-+		cfg.groups, cfg.scopeSHA, err = wandParseGroupPolicy(doc.GroupText)
++		cfg.groups, cfg.scopeSHA, cfg.allowGroupNoPreview, err = wandParseGroupPolicy(doc.GroupText)
 +		if err != nil {
 +			return wandReceiverPolicy{}, err
 +		}
 +	}
 +
++	cfg.authority, err = loadWandAuthority(authorityFD, wandDigest(raw))
++	if err != nil {
++		return wandReceiverPolicy{}, err
++	}
++	if len(cfg.groups) > 0 && cfg.scopeSHA != cfg.authority.scopeSHA() {
++		return wandReceiverPolicy{}, errors.New("group policy differs from the current allowlist")
++	}
++
  	if !wandCurrentJournal(cfg) {
  		return wandReceiverPolicy{}, errors.New("guarded receiver journal descriptor identity differs")
  	}
-@@ -493,7 +527,7 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
+@@ -493,7 +538,7 @@ func loadWandReceiverPolicy(policyFD, journalFD int, monitoring, store string, s
  	}
  	id := stat.Sys().(*syscall.Stat_t)
  	if doc.Device != int64(id.Dev) || doc.Inode != uint64(id.Ino) ||
@@ -828,7 +1425,7 @@ index c7aac52..92f6508 100644
  		return wandReceiverPolicy{}, errors.New("guarded receiver journal identity or approval scope differs")
  	}
  	keep = true
-@@ -505,6 +539,9 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
+@@ -505,6 +550,9 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
  		return nil, errors.New("guarded receiver account differs from configured approval scope")
  	}
  	pacer := newSendPacer(cfg.spacing)
@@ -838,3 +1435,51 @@ index c7aac52..92f6508 100644
  	return startWandCSVReceiver(ctx, cfg, func(ctx context.Context, approval wandCSVConsent, req wandCSVRequest, begin func() error) wandCSVResult {
  		ctx, cancel := context.WithCancel(ctx)
  		defer cancel()
+@@ -513,6 +561,7 @@ func serveWandReceiverCSV(ctx context.Context, a *appPkg.App, cfg wandReceiverPo
+ 		if !ok {
+ 			return wandCSVResult{Status: "not_uploaded", Code: "session_not_confirmed"}
+ 		}
++		go cfg.authority.watch(ctx, cancel)
+ 		handler := wa.AddEventHandler(func(evt any) {
+ 			switch evt.(type) {
+ 			case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure,
+diff --git a/cmd/wacli/wand_receiver_supervisor_test.go b/cmd/wacli/wand_receiver_supervisor_test.go
+index 4bc7b9f..b70face 100644
+--- a/cmd/wacli/wand_receiver_supervisor_test.go
++++ b/cmd/wacli/wand_receiver_supervisor_test.go
+@@ -65,6 +65,17 @@ func TestGuardedReceiverRequiresActualSupervisorJournalDescriptor(t *testing.T)
+ 	if err := os.WriteFile(policy, data, 0600); err != nil {
+ 		t.Fatal(err)
+ 	}
++	config, allowlist := filepath.Join(store, "config"), filepath.Join(store, "allowlist")
++	for _, p := range []string{config, allowlist} {
++		if err := os.WriteFile(p, []byte("synthetic"), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	_, raw := wandAuthorityFixture(t, config, policy, allowlist)
++	authority := filepath.Join(store, "authority")
++	if err := os.WriteFile(authority, raw, 0600); err != nil {
++		t.Fatal(err)
++	}
+ 	for _, path := range []string{journal, other} {
+ 		p, err := os.Open(policy)
+ 		if err != nil {
+@@ -76,10 +87,16 @@ func TestGuardedReceiverRequiresActualSupervisorJournalDescriptor(t *testing.T)
+ 		}
+ 		// Duplicate handles, as production receives descriptors inherited into
+ 		// a separate process. Avoid two Go os.File owners for a test descriptor.
++		auth, err := os.Open(authority)
++		if err != nil {
++			t.Fatal(err)
++		}
++		afd := dupForGuardedTest(t, auth)
++		auth.Close()
+ 		pfd, jfd := dupForGuardedTest(t, p), dupForGuardedTest(t, j)
+ 		p.Close()
+ 		j.Close()
+-		cfg, err := loadWandReceiverPolicy(pfd, jfd, journal, store, sendSpacing{})
++		cfg, err := loadWandReceiverPolicy(pfd, jfd, afd, journal, store, sendSpacing{})
+ 		if path == other && err == nil {
+ 			t.Fatal("accepted alternate child journal")
+ 		}

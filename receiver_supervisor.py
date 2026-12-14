@@ -607,6 +607,8 @@ class Supervisor:
                         return 0
                     if code in (2, 64, 77, 78, 126, 127):
                         raise Halt("child_configuration_or_permission")
+                    if self.settings is not None and self.settings.guarded_csv_receiver is not None:
+                        raise Halt("guarded_receiver_restart_requires_operator")
                     cause = "unexpected_child_exit"
                 self._controls(force_storage=True)
                 if retries >= len(self.retry_delays):

@@ -19,10 +19,11 @@ class GuardedSupervisionTests(unittest.TestCase):
     def test_guarded_launch_contains_only_pinned_descriptors(self):
         store = Path("/private/configured-store")
         from guarded_receiver_config import guarded_receiver_args
-        args = guarded_receiver_args(31, 32, store / "monitoring")
-        self.assertEqual(receiver_command(store, "/approved/candidate", guarded=args)[-6:], [
+        args = guarded_receiver_args(31, 32, store / "monitoring", 33)
+        self.assertEqual(receiver_command(store, "/approved/candidate", guarded=args)[-8:], [
             "--wand-guarded-csv-policy-fd", "31", "--wand-guarded-csv-journal-fd", "32",
             "--wand-guarded-csv-monitoring-dir", str(store / "monitoring"),
+            "--wand-guarded-authority-fd", "33",
         ])
 
     def test_replaced_journal_fails_but_never_writes_replacement(self):
@@ -44,8 +45,8 @@ class GuardedSupervisionTests(unittest.TestCase):
         import hashlib
         import subprocess
         from unittest.mock import Mock
-        from agent_config import parse_config
-        from guarded_receiver_config import VERSION, guarded_launch
+        from agent_config import load_config
+        from guarded_receiver_config import TEXT_VERSION, guarded_launch
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             store = root / "store"
@@ -65,14 +66,19 @@ class GuardedSupervisionTests(unittest.TestCase):
             policy.write_bytes(raw)
             for f in (scope, policy):
                 f.chmod(0o600)
-            settings = parse_config(json.dumps({"store": str(store), "wacli": str(receiver),
+            file = root / "agent-config.json"
+            file.write_text(json.dumps({"store": str(store), "wacli": str(receiver),
                 "allowlist": str(scope), "allowlist_sha256": hashlib.sha256(scope.read_bytes()).hexdigest(),
                 "monitoring_dir": str(journal), "acknowledgment_owner": "synthetic",
                 "guarded_csv_receiver": {"policy_file": str(policy), "policy_sha256": hashlib.sha256(raw).hexdigest(),
                                          "receiver_sha256": hashlib.sha256(receiver.read_bytes()).hexdigest()}}))
-            probe = Mock(return_value=subprocess.CompletedProcess([], 0, VERSION, b""))
+            file.chmod(0o600)
+            settings = load_config(file)
+            probe = Mock(return_value=subprocess.CompletedProcess([], 0, TEXT_VERSION, b""))
             with guarded_launch(settings, {}, probe=probe) as (flags, fds):
-                self.assertEqual(flags[1::2], (str(fds[0]), str(fds[1]), str(journal)))
+                self.assertEqual(flags[1::2], (str(fds[0]), str(fds[1]), str(journal), str(fds[2])))
+                self.assertEqual({entry["kind"] for entry in json.loads(os.pread(fds[2], 16384, 0))["files"]},
+                                 {"config", "policy", "allowlist"})
                 self.assertEqual(os.pread(fds[0], 4096, 0), raw)
                 self.assertEqual(os.fstat(fds[1]).st_ino, peer_stat.st_ino)
                 policy.write_bytes(b"replaced policy must not reach the child")
@@ -90,7 +96,7 @@ class GuardedSupervisionTests(unittest.TestCase):
 
     def test_actual_supervisor_opt_in_never_launches_without_valid_fds(self):
         import hashlib
-        from agent_config import parse_config
+        from agent_config import load_config
         from receiver_supervisor import Supervisor
         class Child:
             pid = 999
@@ -108,7 +114,7 @@ class GuardedSupervisionTests(unittest.TestCase):
             scope = root / "scope"
             policy = root / "policy"
             executable = root / "candidate"
-            executable.write_text("#!/bin/sh\nprintf 'wacli 0.20.0-wand-guarded-csv.2\\n'\n")
+            executable.write_text("#!/bin/sh\nprintf 'wacli 0.20.0-wand-guarded-csv.4\\n'\n")
             executable.chmod(0o700)
             scope.write_text(json.dumps({"entries": [{"jid": "15550001001@s.whatsapp.net", "name": "Synthetic"}]}))
             st = journal.stat()
@@ -124,12 +130,16 @@ class GuardedSupervisionTests(unittest.TestCase):
                              "guarded_csv_receiver":{"policy_file":str(policy),
                                                      "policy_sha256":hashlib.sha256(raw).hexdigest(),
                                                      "receiver_sha256":hashlib.sha256(executable.read_bytes()).hexdigest()}}
-            settings = parse_config(json.dumps(configuration))
+            file = root / "agent-config.json"
+            file.write_text(json.dumps(configuration))
+            file.chmod(0o600)
+            settings = load_config(file)
             captured = []
             def launch(argv, **kwargs):
                 self.assertNotIn("--wand-guarded-csv-policy", argv)
                 self.assertIn("--wand-guarded-csv-policy-fd", argv)
-                policy_fd, journal_fd = kwargs["pass_fds"]
+                policy_fd, journal_fd, authority_fd = kwargs["pass_fds"]
+                self.assertEqual(json.loads(os.pread(authority_fd, 16384, 0))["files"][0]["path"], str(file))
                 self.assertEqual(os.pread(policy_fd, 4096, 0), raw)
                 self.assertEqual(os.fstat(journal_fd).st_ino, st.st_ino)
                 captured.append(tuple(argv))

@@ -6,9 +6,12 @@ SERVER="whatsapp-read"; PLUGIN="wand-whatsapp-agent"; ENTRY="whatsapp_read.py"; 
 def load(rel): return json.loads((ROOT/rel).read_text(encoding="utf-8"))
 def server_def(cfg,name=SERVER):
     s=cfg.get("mcpServers"); assert isinstance(s,dict) and name in s, "missing "+name; return s[name]
-def assert_stdio(tc,srv):
+def assert_stdio(tc,srv,*,forced_read_only=False):
     tc.assertEqual(srv.get("command"),"python3"); tc.assertNotIn("url",srv)
-    args=srv.get("args") or []; tc.assertEqual(args[:-1], ["-I", "-B"])
+    args=srv.get("args") or []
+    if forced_read_only:
+        tc.assertEqual(args[-1], "--read-only"); args=args[:-1]
+    tc.assertEqual(args[:-1], ["-I", "-B"])
     tc.assertTrue(args[-1].endswith("/"+ENTRY) or args[-1] in (ENTRY,"./"+ENTRY), args)
     env=srv.get("env") or {}; inherited=srv.get("env_vars") or []; tc.assertTrue("WHATSAPP_AGENT_CONFIG" in env or "WHATSAPP_AGENT_CONFIG" in inherited, srv)
     v=str(env.get("WHATSAPP_AGENT_CONFIG","")); tc.assertTrue(("${WHATSAPP_AGENT_CONFIG" in v and not v.startswith("/")) or "WHATSAPP_AGENT_CONFIG" in inherited, srv)
@@ -21,7 +24,7 @@ class PluginPackagingTests(unittest.TestCase):
         m=load(".claude-plugin/plugin.json"); self.assertEqual(m["name"],PLUGIN); self.assertEqual(m["version"],VERSION)
         srv=m.get("mcpServers")
         srv=server_def(load(srv[2:] if srv.startswith("./") else srv)) if isinstance(srv,str) else server_def(m)
-        assert_stdio(self,srv); self.assertIn("${CLAUDE_PLUGIN_ROOT}"," ".join(srv["args"]))
+        assert_stdio(self,srv,forced_read_only=True); self.assertIn("${CLAUDE_PLUGIN_ROOT}"," ".join(srv["args"]))
     def test_codex_plugin_manifest(self):
         m=load(".codex-plugin/plugin.json"); self.assertEqual(m["name"],PLUGIN); self.assertEqual(m["version"],VERSION)
         ref=m["mcpServers"]; self.assertIsInstance(ref,str)

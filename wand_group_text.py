@@ -9,7 +9,7 @@ import time
 
 from agent_config import load_config, parse_scope
 from guarded_journal import open_journal
-from guarded_receiver_config import parse_group_policy, private_read, unique_keys, validated_policy
+from guarded_receiver_config import authority_material, parse_group_policy, private_read, unique_keys, validated_policy
 
 MAX_TEXT = 4000
 APPROVAL_ID = re.compile(r"[a-f0-9]{32}")
@@ -45,6 +45,7 @@ def load_enabled():
         raise ValueError("Owner-signed group text is not enabled.")
     with open_journal(settings.monitoring_dir) as journal, open_journal(guard.text_approval_inbox):
         policy = json.loads(validated_policy(settings, journal), object_pairs_hook=unique_keys)
+    authority_material(settings)
     entries = parse_scope(settings, private_read(settings.allowlist, 1024 * 1024))
     return settings, policy, parse_group_policy(policy["group_text"], settings.allowlist_sha256, entries)
 
@@ -99,7 +100,7 @@ def _valid_receipt(result, approval_id, *, approval_sha=None):
         out["message_id"] = msgid
         out["meaning"] = "WhatsApp server accepted; recipient delivery/read not verified."
     if result.get("code") in {"duplicate", "group_not_verified", "session_unverified", "local_guard",
-                               "transport_uncertain", "local_history_warning", "approval_invalid", "approval_scope_or_payload"}:
+                               "transport_uncertain", "local_history_warning", "approval_invalid", "approval_scope_or_payload", "authority_revoked"}:
         out["code"] = result["code"]
     if result.get("code") == "duplicate":
         out["meaning"] = "This attempt did not send. Check the original approval status; do not retry."
@@ -119,9 +120,12 @@ def _approval(settings, policy, groups, args, approval_id):
     record = json.loads(raw, object_pairs_hook=unique_keys)
     expected = {"version": 1, "operation": "wand-owner-group-text-v1", "approval_id": approval_id,
                 "store": str(settings.store.resolve()), "account": policy["account"],
-                "scope_sha256": settings.allowlist_sha256, "group_jid": jid,
+                "scope_sha256": settings.allowlist_sha256, "authority_sha256": _sha(authority_material(settings)),
+                "group_jid": jid,
                 "group_name": args["group_name"], "text_sha256": _sha(args["text"].encode())}
-    if (len(proof) != 64 or not isinstance(record, dict) or set(record) != set(expected) | {"expires_at", "participant_version_id"}
+    if (len(proof) != 64 or not isinstance(record, dict) or set(record) != set(expected) | {"expires_at", "participant_version_id", "consent_mode"}
+            or record.get("consent_mode") not in {"full_preview", "no_preview"}
+            or (record.get("consent_mode") == "no_preview" and not policy["group_text"].get("allow_no_preview", False))
             or not isinstance(record.get("participant_version_id"), str)
             or not re.fullmatch(r"[A-Za-z0-9+/=_:.-]{1,160}", record["participant_version_id"])
             or type(record.get("version")) is not int or any(record[k] != v for k, v in expected.items())

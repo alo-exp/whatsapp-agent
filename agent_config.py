@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -49,6 +49,8 @@ class Settings:
     expected_groups: Optional[int] = None
     expected_direct_chats: Optional[int] = None
     guarded_csv_receiver: Optional[GuardedCSVReceiver] = None
+    config_source: Optional[Path] = field(default=None, compare=False)
+    config_sha256: Optional[str] = field(default=None, compare=False)
 
 
 def _absolute(value):
@@ -81,10 +83,14 @@ def load_config(path=None, *, allow_archive_job=False):
                               str(Path(__file__).with_name('agent-config.json')))
     try:
         config_path = Path(path).expanduser()
-        raw = config_path.read_text(encoding='utf-8')
+        raw = config_path.read_bytes()
+        decoded = raw.decode("utf-8")
     except (OSError, ValueError, TypeError, RuntimeError):
         raise ConfigError('Configuration unavailable or malformed.') from None
-    return parse_config(raw, allow_archive_job=allow_archive_job)
+    settings = parse_config(decoded, allow_archive_job=allow_archive_job)
+    if settings.guarded_csv_receiver is not None:
+        return replace(settings, config_source=config_path.absolute(), config_sha256=hashlib.sha256(raw).hexdigest())
+    return settings
 
 
 def parse_config(raw, *, allow_archive_job=False):

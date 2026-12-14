@@ -148,3 +148,14 @@ structured attempts in this first overlay.
    Verify one healthy authenticated receiver, catch-up and preserved cursor
    and media evidence. Only manually reconcile stale endpoint ownership
    after confirming there is no live owner.
+
+
+The separately maintained [group-text overlay](../wacli-group-text/README.md)
+upgrades guarded supervision to a revocation-aware authority snapshot; its
+qualified .4 binary is required by that variant of the supervisor. In that
+variant even signed CSV consent additionally binds the current
+`authority_sha256`. The owner may compute it offline by taking SHA-256 of
+`guarded_receiver_config.authority_material(load_config(EXACT_CONFIG_PATH))`
+from the same checked out revision, or use the scoped guarded group
+inspection when group text is intentionally configured. No signing key is
+needed to inspect authority metadata.

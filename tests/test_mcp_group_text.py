@@ -33,3 +33,9 @@ class GroupTextMCPTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_group_policy({"scope_sha256": "a" * 64, "groups": groups},
                                "a" * 64, groups)
+
+
+    def test_shipped_claude_entry_point_explicitly_forces_read_only(self):
+        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_bytes())
+        entry = manifest["mcpServers"]["whatsapp-read"]
+        self.assertIn("--read-only", entry["args"])
