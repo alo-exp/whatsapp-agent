@@ -51,3 +51,25 @@ Do not print packet contents to shared logs. Typical metadata includes a private
 `python3 -I -B wa_admin.py setup --config PATH --store PATH --allowlist PATH [--wacli PATH]` checks the existing snapshot schema and then creates but never replaces the config. It uses an existing scope, never alters it, and does not install or pair.
 
 `python3 -I -B wa_admin.py doctor [--config PATH] [--fix]` checks the local prerequisites; its JSON has sanitized check details and never includes message rows or claims live sync. Exit 0 means no check remains actionable; exit 2 means remediation is required. Only explicit `--fix` can make a change, and only to create a missing default monitoring directory after the other checks pass. See the [plugin guide](../help/PLUGINS.md) for host commands and limitations.
+
+### Operator-only private CSV delivery
+
+This is not a plugin tool, and sending is disabled unless the operator sets
+`WAND_ENABLE_PRIVATE_CSV_SEND=1`. Use only after explicit approval of the
+exact private DM, document and caption, with the authorized singleton handoff.
+It does not stop, start, relink or reconfigure the receiver. It refuses the
+inherited read-only policy, active pause/halt, and a locked or unverified store.
+
+```sh
+python3 -I -B wand_send_csv.py plan --config /private/config.json --to APPROVED_DM_JID \
+  --file /private/tasks.csv --filename tasks.csv --caption-file /private/caption.txt
+```
+
+Use private owner-only files. Re-run with `send` in place of `plan`, the
+same arguments, the explicit opt-in and `--approve` equal to the returned
+digest only after reviewing the exact payload and destination. The digest is a
+payload consistency check, not a substitute for approval. A durable local
+intent prevents a second submission with the same digest, including after an
+ambiguous result. Do not delete or reset the intent to retry. Wand invokes
+wacli once; underlying protocol retry behavior belongs to wacli. Verify any
+accepted message in the approved DM before claiming delivery.
