@@ -2,7 +2,7 @@
 import json, unittest
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent.parent
-SERVER="whatsapp-read"; PLUGIN="wand-whatsapp-agent"; ENTRY="whatsapp_read.py"; VERSION="0.2.0"
+SERVER="whatsapp-read"; PLUGIN="wand-whatsapp-agent"; ENTRY="whatsapp_read.py"; VERSION="0.3.0"
 def load(rel): return json.loads((ROOT/rel).read_text(encoding="utf-8"))
 def server_def(cfg,name=SERVER):
     s=cfg.get("mcpServers"); assert isinstance(s,dict) and name in s, "missing "+name; return s[name]

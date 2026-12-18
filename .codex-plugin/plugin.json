@@ -1,7 +1,7 @@
 {
   "name": "wand-whatsapp-agent",
-  "version": "0.2.0",
-  "description": "Local search and catch-up over approved chats, read-only by default. This source supports optional, individually owner-signed group text in Codex with a guarded receiver.",
+  "version": "0.3.0",
+  "description": "Local search and catch-up over approved chats, read-only by default. This source supports optional, individually owner-signed group text in Codex or Claude Code with a guarded receiver.",
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "Wand",
