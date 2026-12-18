@@ -251,6 +251,22 @@ class TrustedDocsT9Tests(unittest.TestCase):
             self.assertIn(tool, text)
         self.assertIn("only with Trusted Session enabled", text)
 
+    def test_skip_mode_chat_name_sentence_qualified_to_dm_in_docs(self):
+        # Finding 2 / SS5.6a: in skip mode only DM chats.name is refused
+        # (wand_trusted_resolve _SELF_CHOSEN); a group matched solely by
+        # its group chat name resolves. Docs must not state the refusal
+        # unqualified for all chat names.
+        qualified = (
+            "DM chat names are treated as unverified in skip mode "
+            "because wacli may fill them from push or business names; "
+            "a group's chat name is not refused on that ground."
+        )
+        unqualified = "Chat names are treated as unverified in skip mode"
+        for rel in ("docs/ARCHITECTURE.md", "docs/RUNBOOK.md"):
+            text = _norm_ws(_read(rel))
+            self.assertIn(qualified, text, rel + ": qualified DM-only wording missing")
+            self.assertNotIn(unqualified, text, rel + ": unqualified wording returned")
+
     def test_docs_say_plainly_required_facts(self):
         # Owners' plain-language facts (brief): off by default, trusts the
         # local agent, owner instruction is the approval, drafts shown by

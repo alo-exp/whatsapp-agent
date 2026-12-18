@@ -600,11 +600,8 @@ def _classify_daemon_reply(reply, rec):
 
     if reply.get("ok") is True:
         # Accepted iff sent is True, id fullmatches, and `to` passes.
-        mid = reply.get("message_id", reply.get("id"))
-        # Daemon §F-2 uses "id"; tolerate "message_id" only via id fallback
-        # above already (reply.get("message_id", ...) would mask missing id;
-        # keep strict: use "id" when present in reply).
-        mid = reply.get("id") if "id" in reply else reply.get("message_id")
+        # Daemon §1 F-2 defines only `id` (§8.5); never read `message_id`.
+        mid = reply.get("id")
         to = reply.get("to")
         mid_ok = isinstance(mid, str) and bool(_MESSAGE_ID_RE.fullmatch(mid))
         to_ok = False

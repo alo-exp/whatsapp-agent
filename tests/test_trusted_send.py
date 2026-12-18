@@ -917,6 +917,40 @@ class OutcomeTests(TrustedCase):
             self.assertEqual(payload["status"], "uncertain", (v, payload))
             self.assertEqual(payload["code"], "receipt_unverified", (v, payload))
 
+    def test_message_id_only_ok_reply_receipt_unverified_no_message_id(self):
+        # Finding 1 / SS1 F-2 + SS8.5: daemon reply field is `id` only.
+        # A reply with only `message_id` (no `id`) must never be accepted.
+        def h(conn, req):
+            return {"ok": True, "sent": True,
+                    "message_id": MESSAGE_ID_OK, "to": DM_JID}
+        p, payload, _ = self._send_prepared(handler=h)
+        self.assertEqual(payload["status"], "uncertain", payload)
+        self.assertEqual(payload["code"], "receipt_unverified", payload)
+        self.assertNotIn("message_id", payload, payload)
+        self.assertEqual(payload.get("to"), DM_JID, payload)
+        # Duplicate / status rebuilds agree (no bogus id persisted).
+        dp, _ = self.call("send_message", {"draft_id": p["draft_id"], "text_sha256": p["text_sha256"]})
+        self.assertEqual(dp, payload, dp)
+        sp, _ = self.call("message_status", {"draft_id": p["draft_id"]})
+        self.assertEqual(sp, payload, sp)
+
+    def test_bad_id_with_good_message_id_receipt_unverified(self):
+        def h(conn, req):
+            return {"ok": True, "sent": True, "id": "bad id!",
+                    "message_id": MESSAGE_ID_OK, "to": DM_JID}
+        p, payload, _ = self._send_prepared(handler=h)
+        self.assertEqual(payload["status"], "uncertain", payload)
+        self.assertEqual(payload["code"], "receipt_unverified", payload)
+        self.assertNotIn("message_id", payload, payload)
+
+    def test_good_id_with_junk_message_id_accepted(self):
+        def h(conn, req):
+            return {"ok": True, "sent": True, "id": MESSAGE_ID_OK,
+                    "message_id": "junk!", "to": DM_JID}
+        p, payload, _ = self._send_prepared(handler=h)
+        self.assertEqual(payload["status"], "accepted", payload)
+        self.assertEqual(payload.get("message_id"), MESSAGE_ID_OK, payload)
+
     def test_ok_not_true_without_error_daemon_error(self):
         def h(conn, req):
             return {"ok": 1, "sent": True, "id": MESSAGE_ID_OK, "to": DM_JID}
