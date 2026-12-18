@@ -16,6 +16,17 @@ class StoreError(Exception):
     """The private store is unavailable or fails its privacy checks."""
 
 
+class ConfigStoreError(StoreError):
+    """Privacy failure of wacli.db or a -wal/-shm sidecar (Finding 2).
+
+    whatsapp_read maps this kind to origin/main's "Configuration
+    unavailable." message (its former _check_private_file(dbpath) /
+    sidecar checks), while every other StoreError there still maps to
+    "Stored snapshot unavailable.". The trusted resolver treats both
+    identically (store_unavailable), since it catches StoreError.
+    """
+
+
 def _uid_ok(info):
     try:
         return os.getuid() == info.st_uid
@@ -57,13 +68,19 @@ def open_store_readonly(store_path, deadline=None):
     Returns a sqlite3.Connection with query_only on and busy_timeout 2000.
     Raises StoreError if the store dir or database is not private, if a
     WAL-mode database lacks private -wal/-shm sidecars, or if the database
-    cannot be opened. Never creates files in the store.
+    cannot be opened. Privacy failures of the database or its sidecars
+    raise ConfigStoreError (a StoreError subclass) so whatsapp_read can
+    restore origin/main's "Configuration unavailable." message for them.
+    Never creates files in the store.
     """
     try:
         store = Path(store_path)
         dbpath = store / "wacli.db"
         check_private_dir(store)
-        check_private_file(dbpath)
+        try:
+            check_private_file(dbpath)
+        except StoreError:
+            raise ConfigStoreError("Private file unavailable.") from None
         try:
             with open(dbpath, "rb") as fh:
                 header = fh.read(20)
@@ -72,7 +89,10 @@ def open_store_readonly(store_path, deadline=None):
         if len(header) >= 20 and (header[18] == 2 or header[19] == 2):
             # WAL-mode database: owner-only sidecars must already exist.
             for side in ("-wal", "-shm"):
-                check_private_file(str(dbpath) + side)
+                try:
+                    check_private_file(str(dbpath) + side)
+                except StoreError:
+                    raise ConfigStoreError("Private file unavailable.") from None
         limit = deadline
 
         def _progress():

@@ -168,13 +168,27 @@ def _run_query(tool, a):
     bound = _take_cursor(a["cursor"], key) if a["cursor"] is not None else None
     store = settings.store
     dbpath = store / "wacli.db"
+    # Finding 2: restore origin/main's ordering/messages for search and
+    # catch_up (ss2 "unchanged", ss11 T7). The store-dir check still
+    # maps to "Stored snapshot unavailable."; db/sidecar privacy
+    # failures map to "Configuration unavailable." via
+    # _check_private_file below (before any stat/open attempt), and
+    # again via ConfigStoreError if the opener re-checks them.
+    _check_private_dir(store, "Stored snapshot unavailable.")
+    _check_private_file(dbpath)
     try:
         dbst = os.stat(dbpath)
+        with open(dbpath, "rb") as fh:
+            header = fh.read(20)
     except OSError:
         raise _Fail(-32603, "Stored snapshot unavailable.") from None
     ident = (dbst.st_dev, dbst.st_ino)
     if bound is not None and bound["ident"] != ident:
         raise _invalid("Invalid cursor.")
+    if len(header) >= 20 and (header[18] == 2 or header[19] == 2):
+        # WAL-mode database: owner-only sidecars must already exist (fail closed).
+        for side in ("-wal", "-shm"):
+            _check_private_file(str(dbpath) + side)
     deadline = time.monotonic() + 5.0
     if bound is not None:
         cap, cutoff, cursor_rowid = bound["cap"], bound["cutoff"], bound["last"]
@@ -202,6 +216,8 @@ def _run_query(tool, a):
         conn.execute("COMMIT")
     except _Fail:
         raise
+    except private_store.ConfigStoreError:
+        raise _Fail(-32603, "Configuration unavailable.") from None
     except private_store.StoreError:
         raise _Fail(-32603, "Stored snapshot unavailable.") from None
     except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):

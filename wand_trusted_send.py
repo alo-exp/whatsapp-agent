@@ -428,7 +428,8 @@ def _prepare(settings, recipient_text, text, now_s, resolver, skip_mode):
         return _reject3("invalid_text", "Text is empty, oversize, or contains NUL.")
     try:
         recipient = resolver.resolve(settings.store, recipient_text,
-                                     skip_draft=bool(skip_mode))
+                                     skip_draft=bool(skip_mode),
+                                     deadline=_time.monotonic() + 5.0)
     except _RErr as exc:
         code = getattr(exc, "code", "") or "recipient_unknown"
         reason = getattr(exc, "reason", "") or code
@@ -785,7 +786,8 @@ def _send_flow(settings, args, now_s, resolver):
 
         # Eligibility re-run (§5.4) via the injected resolver.
         try:
-            resolver.check_eligible(settings.store, rec["jid"])
+            resolver.check_eligible(settings.store, rec["jid"],
+                                    deadline=_time.monotonic() + 5.0)
         except _RErr as exc:
             code = getattr(exc, "code", "") or "recipient_unknown"
             return _reject(code, getattr(exc, "reason", "") or code,

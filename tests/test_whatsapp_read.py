@@ -274,6 +274,46 @@ class WhatsappReadTests(unittest.TestCase):
                 p2 = wr._run_query("search", wr._validate_args("search", dict(args, cursor=p1["next_cursor"])))
         self.assertNotIn("b-edge", [m["msg_id"] for m in fresh["messages"]])
         self.assertEqual([m["msg_id"] for m in p2["messages"]], ["b-edge"]); self.assertFalse(p2["has_more"])
+    def test_nonprivate_db_message_is_configuration_unavailable(self):
+        # Finding 2 / origin/main: a 0644 wacli.db fails
+        # _check_private_file(dbpath) -> "Configuration unavailable."
+        # (code -32603 via _Fail; tools/call surfaces e.message).
+        os.chmod(self.fx.db, 0o644)
+        try:
+            s = self.started()
+            for name, args in (("search", {"query": "hello"}), ("catch_up", {"limit": 1})):
+                r = s.call(name, args); iserr, payload, _ = s.payload(r)
+                self.assertTrue(iserr or "error" in r, r)
+                self.assertEqual((payload or {}).get("error"), "Configuration unavailable.", r)
+                self.assertNotIn("Stored snapshot unavailable.", json.dumps(r))
+        finally:
+            os.chmod(self.fx.db, 0o600)
+        self.ok(self.started(), "search", {"query": "hello"})
+
+    def test_nonprivate_wal_message_is_configuration_unavailable(self):
+        # Finding 2 / origin/main: a 0644 -wal sidecar fails the WAL
+        # sidecar _check_private_file checks -> same pinned message.
+        w = sqlite3.connect(self.fx.db); w.execute("PRAGMA journal_mode=WAL"); w.execute("PRAGMA wal_autocheckpoint=0")
+        w.execute("INSERT INTO messages(chat_jid,msg_id,ts,from_me,sender_name,text)VALUES(?,?,?,?,?,?)", (GROUP, "walmsg1", self.fx.now - 5, 0, "S", "wal-config-marker")); w.commit()
+        wal = Path(str(self.fx.db) + "-wal")
+        try:
+            for side in ("-wal", "-shm"): os.chmod(str(self.fx.db) + side, 0o600)
+            self.assertGreater(wal.stat().st_size, 0)
+            os.chmod(wal, 0o644)
+            s = self.started()
+            for name, args in (("search", {"query": "wal-config-marker"}), ("catch_up", {"limit": 1})):
+                r = s.call(name, args); iserr, payload, _ = s.payload(r)
+                self.assertTrue(iserr or "error" in r, r)
+                self.assertEqual((payload or {}).get("error"), "Configuration unavailable.", r)
+                self.assertNotIn("Stored snapshot unavailable.", json.dumps(r))
+        finally:
+            try: os.chmod(wal, 0o600)
+            except Exception: pass
+            w.close()
+        for side in ("-wal", "-shm"):
+            p = Path(str(self.fx.db) + side)
+            if p.exists(): p.unlink()
+
     def test_shared_scope_definitions_used(self):
         import agent_config
         spec = importlib.util.spec_from_file_location("wr_shared", SERVER)

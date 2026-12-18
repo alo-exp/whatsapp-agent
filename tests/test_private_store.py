@@ -202,5 +202,64 @@ class PrivateStoreTests(unittest.TestCase):
             conn.close()
 
 
+
+    def _is_config_error(self, exc):
+        # Behavioural distinction without assuming the green API shape:
+        # pass iff the exception is a ConfigStoreError when that class
+        # exists, else iff it is a distinct (sub)type from plain StoreError.
+        cls = getattr(private_store, "ConfigStoreError", None)
+        if cls is not None:
+            return isinstance(exc, cls)
+        return type(exc) is not private_store.StoreError
+
+    # --- Finding 2: db/sidecar privacy failures are distinguishable ---
+    def test_open_nonprivate_db_raises_config_store_error(self):
+        # A 0644 wacli.db must raise a StoreError subclass distinguishable
+        # from a plain snapshot failure, so whatsapp_read can restore
+        # origin/main's "Configuration unavailable." message for it.
+        os.chmod(self.db, 0o644)
+        try:
+            with self.assertRaises(private_store.StoreError) as cm:
+                self.open_store()
+        finally:
+            os.chmod(self.db, 0o600)
+        self.assertTrue(self._is_config_error(cm.exception), repr(cm.exception))
+
+    def test_open_nonprivate_wal_sidecar_raises_config_store_error(self):
+        writer = self._held_wal_writer()
+        wal = Path(str(self.db) + "-wal")
+        try:
+            os.chmod(wal, 0o644)
+            with self.assertRaises(private_store.StoreError) as cm:
+                self.open_store()
+            self.assertTrue(self._is_config_error(cm.exception), repr(cm.exception))
+        finally:
+            try:
+                os.chmod(wal, 0o600)
+            except Exception:
+                pass
+            writer.close()
+
+    def test_open_missing_db_raises_config_store_error(self):
+        # Origin/main: a missing wacli.db fails _check_private_file(dbpath)
+        # -> "Configuration unavailable." (before any stat/open attempt).
+        self.db.unlink()
+        with self.assertRaises(private_store.StoreError) as cm:
+            self.open_store()
+        self.assertTrue(self._is_config_error(cm.exception), repr(cm.exception))
+        self.assertFalse(self.db.exists())
+
+    def test_open_nonprivate_store_dir_is_not_config_store_error(self):
+        # Store-dir failures mapped to "Stored snapshot unavailable." on
+        # origin/main and must stay plain StoreError (not the config kind).
+        os.chmod(self.store, 0o750)
+        try:
+            with self.assertRaises(private_store.StoreError) as cm:
+                self.open_store()
+            self.assertFalse(self._is_config_error(cm.exception), repr(cm.exception))
+        finally:
+            os.chmod(self.store, 0o700)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,7 +49,7 @@ class FakeResolver:
         self.calls = []
 
     def resolve(self, store_path, recipient, *, skip_draft=False, deadline=None):
-        self.calls.append(("resolve", recipient, skip_draft))
+        self.calls.append(("resolve", recipient, skip_draft, deadline))
         outcome = self.resolve_map.get(recipient)
         if isinstance(outcome, Exception):
             raise outcome
@@ -62,7 +62,7 @@ class FakeResolver:
                          matched_fields=("jid",))
 
     def check_eligible(self, store_path, jid, *, deadline=None):
-        self.calls.append(("check_eligible", jid))
+        self.calls.append(("check_eligible", jid, deadline))
         v = self.eligible.get(jid, True)
         if isinstance(v, Exception):
             raise v
@@ -445,14 +445,14 @@ class PrepareTests(TrustedCase):
                                     settings=self.settings(skip=True))
         self.assertTrue(is_err)
         self.assertEqual(payload["code"], "recipient_unverified_name")
-        self.assertIn(("resolve", "Pushy", False), self.resolver.calls)
+        self.assertTrue(any(c[:3] == ("resolve", "Pushy", False) for c in self.resolver.calls), self.resolver.calls)
         # and via the skip form the flag is True
         self.resolver.calls.clear()
         payload, is_err = self.call("send_message",
                                     {"recipient": "Pushy", "text": "hi"},
                                     settings=self.settings(skip=True))
         self.assertTrue(is_err)
-        self.assertIn(("resolve", "Pushy", True), self.resolver.calls)
+        self.assertTrue(any(c[:3] == ("resolve", "Pushy", True) for c in self.resolver.calls), self.resolver.calls)
 
 
 # ================================================================= send happy / duplicate / intent
@@ -1646,6 +1646,70 @@ class DefaultResolverTests(TrustedCase):
             self.settings(), now=NOW0)
         self.assertTrue(is_err, payload)
         self.assertEqual(payload["code"], "store_unavailable", payload)
+
+
+
+
+class DeadlineWiringTests(TrustedCase):
+    """Finding 1 (ss5.1/ss5.6): production prepare/send must pass a
+    monotonic progress deadline ~5s ahead to the resolver, on both the
+    prepare path (resolve) and the send-time eligibility re-run
+    (check_eligible). The fake records the deadline it receives."""
+
+    def _assert_future_deadline(self, deadline, before, after):
+        self.assertIsNotNone(deadline, "resolver received no deadline")
+        self.assertIsInstance(deadline, float)
+        # monotonic + 5.0s: strictly after call start, not in the past,
+        # and within a few seconds of the expected future instant.
+        self.assertGreater(deadline, before, deadline)
+        self.assertLessEqual(deadline, after + 5.0, deadline)
+        self.assertGreater(deadline - before, 4.0, deadline)
+        self.assertLessEqual(deadline - before, 6.0, deadline)
+
+    def _deadlines_for(self, kind):
+        # resolve records ("resolve", recipient, skip_draft, deadline);
+        # check_eligible records ("check_eligible", jid, deadline).
+        return [c[3] if c[0] == "resolve" else c[2]
+                for c in self.resolver.calls if c[0] == kind]
+
+    def test_prepare_passes_future_monotonic_deadline_to_resolve(self):
+        before = time.monotonic()
+        payload, is_err = self.prepare()
+        after = time.monotonic()
+        self.assertFalse(is_err, payload)
+        self.assertEqual([c[0] for c in self.resolver.calls], ["resolve"])
+        for d in self._deadlines_for("resolve"):
+            self._assert_future_deadline(d, before, after)
+
+    def test_send_passes_future_monotonic_deadline_to_check_eligible(self):
+        self.daemon.set_handler(ok_handler(to=DM_JID))
+        p = self.prepare_ok()
+        self.resolver.calls.clear()
+        before = time.monotonic()
+        payload, is_err = self.call("send_message",
+                                    {"draft_id": p["draft_id"],
+                                     "text_sha256": p["text_sha256"]})
+        after = time.monotonic()
+        self.assertFalse(is_err, payload)
+        self.assertEqual(payload["status"], "accepted", payload)
+        self.assertEqual([c[0] for c in self.resolver.calls], ["check_eligible"])
+        for d in self._deadlines_for("check_eligible"):
+            self._assert_future_deadline(d, before, after)
+
+    def test_skip_send_one_shot_passes_deadline_on_both_paths(self):
+        self.daemon.set_handler(ok_handler(to=DM_JID))
+        before = time.monotonic()
+        payload, is_err = self.call("send_message",
+                                    {"recipient": DM_JID, "text": "one shot"},
+                                    settings=self.settings(skip=True))
+        after = time.monotonic()
+        self.assertFalse(is_err, payload)
+        self.assertEqual(payload["status"], "accepted", payload)
+        kinds = [c[0] for c in self.resolver.calls]
+        self.assertEqual(kinds, ["resolve", "check_eligible"], self.resolver.calls)
+        for kind in ("resolve", "check_eligible"):
+            for d in self._deadlines_for(kind):
+                self._assert_future_deadline(d, before, after)
 
 
 if __name__ == "__main__":
