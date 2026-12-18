@@ -169,16 +169,45 @@ class DocsRepairTests(unittest.TestCase):
                 self.assertIn(needle, text, rel + ": " + needle)
 
     def test_cloud_leg_statement_accurate_and_old_claim_gone(self):
+        # Pin update (not TDD red/green): val3 F1 (binding triage,
+        # val3tri.triage.md) deliberately removed the trailing clause
+        # "...and is exercised by the one owner-authorised real test"
+        # in favour of a simulated-handoff step, now pinned in
+        # tests/test_trusted_docs.py. The still-valid val2 intent is
+        # kept: the old "covered only by ..." claim stays gone, and
+        # docs still say the plugin path is exercised by
+        # `plugin-scenarios` with a fake socket.
         accurate = ("The plugin path is exercised by `plugin-scenarios` "
                     "with a fake socket; the Remote Control relay only "
-                    "carries the owner's message text to the Mac session "
-                    "and is exercised by the one owner-authorised real test.")
+                    "carries the owner's message text to the Mac session.")
+        removed = ("The plugin path is exercised by `plugin-scenarios` "
+                   "with a fake socket; the Remote Control relay only "
+                   "carries the owner's message text to the Mac session "
+                   "and is exercised by the one owner-authorised real test.")
         old = "covered only by the owner-authorised real test"
         for rel in ("docs/RUNBOOK.md", "help/PLUGINS.md"):
             text = _norm(_read(rel))
             self.assertIn(accurate, text, rel)
+            self.assertNotIn(removed, text, rel)
             self.assertNotIn(old, text, rel)
         self.assertNotIn(old, _read("tests/e2e2/run_e2e2.sh"))
+        # v8 finding 1 (exU): the removed clause (val3 F1) must not
+        # survive in the harness header either. run_e2e2.sh is a
+        # wrapped shell comment, so strip the leading comment marker
+        # per line before the same _norm whitespace collapse used
+        # for the docs above -- plain _norm on the raw file leaves
+        # "#" tokens between wrapped words and could never match.
+        shell_text = _norm(re.sub(r"(?m)^#[ ]?", "",
+                                  _read("tests/e2e2/run_e2e2.sh")))
+        self.assertNotIn("is exercised by the one owner-authorised "
+                         "real test", shell_text,
+                         "tests/e2e2/run_e2e2.sh")
+        self.assertNotIn(removed, shell_text, "tests/e2e2/run_e2e2.sh")
+        self.assertIn(accurate, shell_text, "tests/e2e2/run_e2e2.sh")
+        self.assertIn("Simulated handoff in docs/RUNBOOK.md",
+                      shell_text, "tests/e2e2/run_e2e2.sh")
+        self.assertIn("fake-daemon delta 1 then 1",
+                      shell_text, "tests/e2e2/run_e2e2.sh")
 
 
 class HarnessRepairTests(unittest.TestCase):

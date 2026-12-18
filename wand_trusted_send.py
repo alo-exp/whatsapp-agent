@@ -1062,9 +1062,16 @@ def call(name, args, settings, *, now=None, resolve=None):
                 or not isinstance(args.get("recipient"), str)
                 or not isinstance(args.get("text"), str)):
             return _reject("invalid_arguments", "prepare_message requires recipient and text.")
+        # val3 F2 (triage option a): pass skip_draft just as send_message
+        # below reads it, so a skip-on prepare refuses a DM matched only
+        # by a self-chosen push/business/chat name (5.6a) instead of
+        # drafting a sendable recipient the owner never sees. Skip-off
+        # behaviour is unchanged (skip_mode=False).
+        skip = bool(getattr(settings.trusted_session, "skip_draft", False)) \
+            if getattr(settings, "trusted_session", None) is not None else False
         payload, is_err, _did = _prepare(
             settings, args["recipient"], args["text"], now_s, resolver,
-            skip_mode=False)
+            skip_mode=skip)
         return payload, is_err
 
     if name == "send_message":

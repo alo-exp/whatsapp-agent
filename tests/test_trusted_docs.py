@@ -350,9 +350,10 @@ class TrustedDocsVal1FindingsTests(unittest.TestCase):
             self.assertIn(CLOUD_HEADING, text, rel + ": cloud heading missing")
             self.assertIn(CLOUD_S1, text, rel + ": Mac session start missing")
             self.assertIn(CLOUD_S2, text, rel + ": no-new-bridge sentence missing")
-        runbook = _norm_ws(_read("docs/RUNBOOK.md"))
-        self.assertIn(CLOUD_NOT_SIMULATED, runbook,
-                      "RUNBOOK must state the cloud leg is not simulated")
+        for rel in ("docs/RUNBOOK.md", "help/PLUGINS.md"):
+            self.assertNotIn(CLOUD_NOT_SIMULATED, _norm_ws(_read(rel)),
+                             rel + ": cloud leg must not be described as "
+                             "exercised only by the real test")
 
     def test_finding3_permission_prompt_guidance(self):
         for rel in ("README.md", "docs/RUNBOOK.md", "help/PLUGINS.md"):
@@ -415,6 +416,56 @@ class TrustedDocsVal1FindingsTests(unittest.TestCase):
         self.assertIn(EXPIRY_GUIDANCE, runbook)
         self.assertIn(EXPIRY_LIFETIME, _norm_ws(_read("README.md")))
 
+
+# --- val3 F1 (exS): simulated Remote Control handoff before the real test -
+OLD_EXERCISED_PHRASE = "exercised by the one owner-authorised real test"
+SIMULATED_HANDOFF = "Simulated handoff (before the real test)"
+SYNTHETIC_OVERRIDE = "claude --settings '{\"env\":{\"WHATSAPP_AGENT_CONFIG\":\"<synthetic config>\"}}'"
+FAKE_DAEMON_LOG_CHECK = "fake-daemon log delta is 1 then 1"
+ONLY_THEN_REAL = (
+    "Only then switch to the real config for the one owner-authorised real test"
+)
+SIMULATED_HANDOFF_NEEDLES = [
+    SIMULATED_HANDOFF,
+    "installed plugin must be at 0.4.0",
+    "user-settings `env` value is what a Remote Control session receives",
+    "Start the Mac Remote Control session the documented way",
+    "user settings loaded, no `--setting-sources` restriction",
+    "session-only env override",
+    SYNTHETIC_OVERRIDE,
+    "synthetic config whose socket is a fake daemon",
+    "Confirm in the init event",
+    "single 0.4.0 Wand plugin",
+    "dictated send (A) and draft-then-'send it' (B)",
+    "from the Claude cloud session",
+    FAKE_DAEMON_LOG_CHECK,
+    "real socket was untouched",
+    ONLY_THEN_REAL,
+]
+
+class TrustedExSVal3F1Tests(unittest.TestCase):
+    """val3 F1 docs (exS): the Remote Control relay is exercised by a
+    simulated handoff before the one owner-authorised real test, not
+    by the real test itself (TS-PLAN s0; val3tri Fix item 2)."""
+
+    def test_val3_f1_simulated_handoff_in_runbook_and_plugins(self):
+        for rel in ("docs/RUNBOOK.md", "help/PLUGINS.md"):
+            text = _norm_ws(_read(rel))
+            self.assertNotIn(OLD_EXERCISED_PHRASE, text, rel)
+            for needle in SIMULATED_HANDOFF_NEEDLES:
+                self.assertIn(needle, text, rel + ": missing " + needle)
+            # The override and daemon-log check precede switching to the
+            # real config, and the simulated handoff is named first.
+            self.assertLess(text.index(SIMULATED_HANDOFF),
+                            text.index(ONLY_THEN_REAL), rel)
+            self.assertLess(text.index(SYNTHETIC_OVERRIDE),
+                            text.index(FAKE_DAEMON_LOG_CHECK), rel)
+            self.assertLess(text.index(FAKE_DAEMON_LOG_CHECK),
+                            text.index(ONLY_THEN_REAL), rel)
+
+    def test_val3_f1_changelog_040_lists_simulated_handoff_doc(self):
+        head = _read("CHANGELOG.md").split("## 0.3.0")[0]
+        self.assertIn(SIMULATED_HANDOFF, head)
 
 # --- exL (E1/B): description + harness pins -------------------------------
 EXL_SKIP_FORMS_SENTENCE = (

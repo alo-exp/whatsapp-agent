@@ -436,16 +436,22 @@ class PrepareTests(TrustedCase):
         self.assertEqual(self.journal_files(), [])
 
     def test_prepare_skip_unverified_passed_through(self):
-        # prepare_message has no skip form: it passes skip_draft=False so a
-        # push-only name still prepares (owner sees matched_on/JID, section
-        # 5.6a). The skip form of send_message passes True.
+        # val3 F2 / triage option (a): prepare_message passes
+        # skip_mode=skip_draft read the same way as send_message, so with
+        # skip_draft on a self-chosen-name-only recipient is refused at
+        # prepare (recipient_unverified_name), exactly as the one-shot
+        # send form refuses it (TS-PLAN 5.6a; RUNBOOK:151 and
+        # ARCHITECTURE:78: "DM chat names are treated as unverified in
+        # skip mode"). Before the fix this passed False and drafted.
         self.resolver.resolve_map["Pushy"] = RecipientError("recipient_unverified_name", "x")
         payload, is_err = self.call("prepare_message",
                                     {"recipient": "Pushy", "text": "hi"},
                                     settings=self.settings(skip=True))
         self.assertTrue(is_err)
         self.assertEqual(payload["code"], "recipient_unverified_name")
-        self.assertTrue(any(c[:3] == ("resolve", "Pushy", False) for c in self.resolver.calls), self.resolver.calls)
+        self.assertTrue(any(c[:3] == ("resolve", "Pushy", True) for c in self.resolver.calls), self.resolver.calls)
+        self.assertFalse(any(c[:3] == ("resolve", "Pushy", False) for c in self.resolver.calls), self.resolver.calls)
+        self.assertEqual(self.journal_files(), [])
         # and via the skip form the flag is True
         self.resolver.calls.clear()
         payload, is_err = self.call("send_message",
@@ -453,6 +459,24 @@ class PrepareTests(TrustedCase):
                                     settings=self.settings(skip=True))
         self.assertTrue(is_err)
         self.assertTrue(any(c[:3] == ("resolve", "Pushy", True) for c in self.resolver.calls), self.resolver.calls)
+
+    def test_prepare_skip_off_unverified_still_passes_flag_false(self):
+        # Companion (val3 F2 option a): skip-off behaviour is unchanged.
+        # prepare_message resolves with skip_draft=False, so a
+        # push-name-only recipient still prepares a draft and the owner
+        # sees matched_on/JID in it (section 5.6a draft-review case).
+        self.resolver.resolve_map["Pushy"] = Recipient(
+            jid=DM_JID, type="dm", name="Pushy Person",
+            matched_on="push_name", matched_fields=("push_name",))
+        payload, is_err = self.call("prepare_message",
+                                    {"recipient": "Pushy", "text": "hi"},
+                                    settings=self.settings(skip=False))
+        self.assertFalse(is_err, payload)
+        self.assertEqual(payload["recipient"]["jid"], DM_JID)
+        self.assertEqual(payload["recipient"]["matched_on"], "push_name")
+        self.assertTrue(any(c[:3] == ("resolve", "Pushy", False) for c in self.resolver.calls), self.resolver.calls)
+        self.assertFalse(any(c[:3] == ("resolve", "Pushy", True) for c in self.resolver.calls), self.resolver.calls)
+        self.assertEqual(len(self.journal_files()), 1)
 
 
 # ================================================================= send happy / duplicate / intent
