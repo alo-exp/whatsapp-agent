@@ -435,7 +435,7 @@ index 0000000..b03ec82
 +}
 diff --git a/cmd/wacli/wand_group_text_mcp_test.go b/cmd/wacli/wand_group_text_mcp_test.go
 new file mode 100644
-index 0000000..7176e39
+index 0000000..8da1c13
 --- /dev/null
 +++ b/cmd/wacli/wand_group_text_mcp_test.go
 @@ -0,0 +1,258 @@
@@ -656,13 +656,13 @@ index 0000000..7176e39
 +	for _, arg := range claude.Args {
 +		args = append(args, strings.ReplaceAll(arg, "${CLAUDE_PLUGIN_ROOT}", project))
 +	}
-+	readOnly := exec.Command(claude.Command, args...)
-+	readOnly.Dir = project
-+	readOnly.Env = []string{"PATH=" + os.Getenv("PATH"), "WHATSAPP_AGENT_CONFIG=" + path}
-+	readOnly.Stdin = strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
-+	list, err := readOnly.Output()
-+	if err != nil || strings.Contains(string(list), "send_group_text") || !strings.Contains(string(list), "search") {
-+		t.Fatalf("Claude entry did not stay read-only: %s %v", list, err)
++	claudeEntry := exec.Command(claude.Command, args...)
++	claudeEntry.Dir = project
++	claudeEntry.Env = []string{"PATH=" + os.Getenv("PATH"), "WHATSAPP_AGENT_CONFIG=" + path}
++	claudeEntry.Stdin = strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
++	list, err := claudeEntry.Output()
++	if err != nil || !strings.Contains(string(list), "send_group_text") || !strings.Contains(string(list), "search") {
++		t.Fatalf("Claude entry did not expose group text: %s %v", list, err)
 +	}
 +
 +	// A stale legacy endpoint cannot serve the group if .4 is unavailable.

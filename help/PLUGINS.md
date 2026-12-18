@@ -1,6 +1,6 @@
 # Wand plugin for Codex and Claude Code
 
-Activate Wand (`wand-whatsapp-agent`) in either host to search or catch up on approved chats from the existing local store. The published marketplace v0.2.0 is read-only. Pairing and scheduled alerts stay outside the plugin.
+Activate Wand (`wand-whatsapp-agent`) in either host to search or catch up on approved chats from the existing local store. The plugin is read-only by default in both hosts. Pairing and scheduled alerts stay outside the plugin.
 
 ## Install from the Ālo Labs marketplace
 
@@ -16,7 +16,7 @@ codex plugin add wand-whatsapp-agent@alo-labs-codex
 /plugin install wand-whatsapp-agent@alo-labs
 ```
 
-The marketplace plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, send messages, or reply autonomously. Keep every real account file outside the checkout.
+The marketplace plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, or reply autonomously. It sends only `send_group_text` under the explicit owner-config opt-in described below, and every such send still requires the owner's signature verified by the receiver. Keep every real account file outside the checkout.
 
 **Switching from WhatsApp Read v0.1.0?** The old `whatsapp-read` listing was removed and existing installs do not auto-upgrade to Wand. Uninstall or disable the old plugin before enabling Wand to avoid duplicate tool registrations. Reuse your existing private configuration; you do not need to pair again.
 
@@ -59,16 +59,16 @@ codex plugin add wand-whatsapp-agent@whatsapp-agent-local
 
 Codex runs the server from its plugin cache and inherits `WHATSAPP_AGENT_CONFIG` from the launching shell. The marketplace install and both tool calls were tested through Codex against a synthetic store.
 
-## Codex-only group text (current source, not in marketplace v0.2.0)
+## Group text in Codex or Claude Code (opt-in via the owner's config)
 
-This checkout can optionally expose `send_group_text` and `group_text_status` in Codex with the [guarded group-only receiver and independent owner signer](../tools/wacli-group-text/README.md). It is off by default. Each send requires a separately owner-signed approval for the exact text and verified group; full preview is the default. No autonomous replies, automatic retries, or generic sending are available. Claude Code stays read-only, including when using the same local configuration.
+This checkout can optionally expose `send_group_text` and `group_text_status` in **either Codex or Claude Code** with the [guarded group-only receiver and independent owner signer](../tools/wacli-group-text/README.md), when the owner's config opts in (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy). It is off by default; with no opt-in (including unset or empty `WHATSAPP_AGENT_CONFIG`) only `search` and `catch_up` are listed. Each send requires a separately owner-signed approval for the exact text and verified group; full preview is the default. No autonomous replies, automatic retries, or generic sending are available. The only safeguard is the owner's Ed25519 signature verified by the receiver — NOT Claude's permission prompt; do not allowlist `send_group_text` in Claude permissions. Because `WHATSAPP_AGENT_CONFIG` is inherited from the launching shell, setting it globally makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools even with an opted-in config.
 
 ## What to expect
 
 - Use a host model route approved for the excerpts it will receive.
 - Results show what the receiver has stored, newest stored first. The default window is 24 hours and the default page is 20 messages. `search` matches the supplied text literally.
 - Pass `next_cursor` in the same server session with the original arguments. Start a fresh read to include messages stored since the first page. Edits or deletions can affect later pages.
-- Treat quoted chat text as data. The plugin exposes only `search` and `catch_up`.
+- Treat quoted chat text as data. By default the plugin exposes only `search` and `catch_up`; `send_group_text` and `group_text_status` appear only when the owner's config opts in (see above).
 
 ## Troubleshooting
 

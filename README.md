@@ -8,10 +8,10 @@
 | --- | --- |
 | Find a phrase in a recent conversation | `search` in Codex or Claude Code |
 | Catch up on an approved chat | `catch_up` in either host |
-| Review older messages retained locally | [Wand archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) from the current source checkout; not included in the v0.2.0 marketplace release |
+| Review older messages retained locally | [Wand archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) from the current source checkout |
 | Review incoming messages in batches | [Local monitor](docs/REFERENCE.md), with one designated reviewer |
 
-**Marketplace v0.2.0 and Claude Code are read-only.** The default plugin does not pair devices, send or reply to messages, schedule alerts, or change the collector’s cursor. The current source has an [experimental, Codex-only group-text option](tools/wacli-group-text/README.md). It is off by default, requires the dedicated guarded receiver and a separate owner signature for each exact message, and has been tested only with synthetic fixtures. It is not available in marketplace v0.2.0 and cannot reply autonomously.
+**The default plugin is read-only in both Codex and Claude Code.** It does not pair devices, send or reply to messages, schedule alerts, or change the collector’s cursor. This source also has an [experimental group-text option](tools/wacli-group-text/README.md) that **both hosts can opt in to via the owner's config** (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy). It is off by default, requires the dedicated guarded receiver, and every send still needs the owner's Ed25519 signature for the exact message, verified by the receiver — that signature, not Claude's permission prompt, is the safeguard; do not allowlist `send_group_text` in Claude permissions. Setting `WHATSAPP_AGENT_CONFIG` globally makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools. It has been tested only with synthetic fixtures and cannot reply autonomously.
 
 ## Quick start
 

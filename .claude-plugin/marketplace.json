@@ -4,15 +4,15 @@
     "name": "whatsapp-agent"
   },
   "metadata": {
-    "description": "Local checkout marketplace for Wand, a read-only WhatsApp plugin.",
-    "version": "0.2.0"
+    "description": "Local checkout marketplace for Wand, a WhatsApp plugin that is read-only by default.",
+    "version": "0.3.0"
   },
   "plugins": [
     {
       "name": "wand-whatsapp-agent",
       "source": "./",
-      "version": "0.2.0",
-      "description": "Read-only search and catch-up over the approved local WhatsApp store."
+      "version": "0.3.0",
+      "description": "Search and catch-up over the approved local WhatsApp store, read-only by default. Both Codex and Claude Code can opt in via the owner's config to owner-signed group text with a guarded receiver."
     }
   ]
 }
