@@ -349,7 +349,11 @@ def main():
             _send(_err_obj(rid, -32600, "Invalid Request.")); continue
         try:
             if method == "initialize":
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": PROTOCOL, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "whatsapp-read", "version": "0.4.0"}}})
+                _init_result = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "whatsapp-read", "version": "0.4.0"}}
+                _trusted_init = _trusted_extension()
+                if _trusted_init is not None:
+                    _init_result["instructions"] = _trusted_init[0].INSTRUCTIONS
+                _send({"jsonrpc": "2.0", "id": rid, "result": _init_result})
             elif method == "ping":
                 _send({"jsonrpc": "2.0", "id": rid, "result": {}})
             elif method == "tools/list":

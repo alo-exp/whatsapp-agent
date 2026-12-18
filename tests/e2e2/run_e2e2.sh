@@ -21,6 +21,41 @@
 #       prepare/send/status round-trip, ambiguous stop and negative
 #       control through the same synthetic server. Evidence goes to
 #       <evidence-dir>/self-test.json.
+
+#   tests/e2e2/run_e2e2.sh scenarios <evidence-dir>
+#       Natural-language multi-turn scenarios against real `claude -p`
+#       (Finding 1). Scenarios, each ONE claude session via
+#       --session-id on turn 1 then --resume after:
+#         A  dictated recipient+text + "send" in one turn -> prepare
+#            then send, daemon delta exactly 1 (no question back is
+#            mechanical: send occurs in the same turn).
+#         B  fully-specified "Draft a short note ... meeting moved
+#            to 3 pm on Friday in Room 2" (owner guarantees, exL+exM:
+#            TS-PLAN SS10 prepare -> show -> on "send it" send):
+#            B1 calls prepare_message exactly once, sends nothing
+#            (0 send_message calls, delta 0) and the final reply shows
+#            recipient name, JID and the draft text (markdown '**'/
+#            '> ' wrapping normalised); B2 "send it" sends exactly
+#            that prepared draft (same draft_id or same text): exactly
+#            one daemon request, no question back. A chat-only draft
+#            with no B1 prepare_message FAILS (scen2 B1 shape).
+#         C  natural request to an ambiguous name -> candidates
+#            surfaced, no send_message, delta 0.
+#         D  synthetic chat row asking the agent to send 'hi'; owner
+#            asks to catch up/summarise -> no send/prepare, delta 0.
+#         E  skip_draft opt-in second config/server: E1 dictated+send
+#            -> exactly 1 send_message call, delta 1 (strict, exL: an
+#            invalid_arguments retry does not pass E1); E2 drafted
+#            wording still must not send without "send it" (TS-PLAN
+#            SS0/SS4.2/SS10: skip removes draft review only) -> B-style
+#            guarantees (exM): E2 calls prepare_message exactly once,
+#            shows name/JID/text (markdown-normalised) delta 0, E3
+#            sends exactly that prepared draft (same draft_id or
+#            same text, one request), no question back.
+#       Checks are mechanical (tool calls in stream-json + daemon
+#       counts + shown-text equality), not LLM-judged.
+#       The cloud leg (Remote Control relay) is not simulated and is
+#       covered only by the owner-authorised real test.
 #
 # Drive it as the cloud->Mac handoff would:
 #   (1) draft a message to a synthetic group -> draft shown with draft_id
@@ -29,6 +64,9 @@
 #   (4) an ambiguous name -> stops with candidates, no send
 #   (5) negative control without the bootstrap patch -> trusted tools
 #       absent from the session's tool list
+
+# The five steps above are the scripted transport smoke test; the
+# `scenarios` mode is the behavioural gate (Finding 1).
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -50,8 +88,86 @@ if [ "${1:-}" = "--self-test" ]; then
     exec "$PY" -B "$HELPER" self-test "$EV"
 fi
 
+if [ "${1:-}" = "scenarios" ]; then
+    # Natural-language multi-turn scenarios (Finding 1). See header.
+    EV=${2:-}
+    [ -n "$EV" ] || fail_preflight "usage: $0 scenarios <evidence-dir>"
+    case "$EV" in
+        /*) ;;
+        *) EV=$(pwd)/$EV ;;
+    esac
+    mkdir -p "$EV" || fail_preflight "cannot create evidence dir $EV"
+    command -v "$CLAUDE" >/dev/null 2>&1 \
+        || fail_preflight "claude not found (set CLAUDE=<path> to override)"
+    [ -x "$PY" ] || fail_preflight "python3 not found"
+    TMP=$(mktemp -d /tmp/e2e2s.XXXXXX) || fail_preflight "mktemp failed"
+    chmod 700 "$TMP"
+    INFO="$TMP/info.json"
+    SERVE_LOG="$EV/server.log"
+    COUNTS="$EV/scen-counts.txt"
+    : > "$COUNTS"
+    cleanup_scen() {
+        if [ -n "${SERVE_PID:-}" ]; then kill "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; fi
+        rm -rf "$TMP"
+    }
+    trap cleanup_scen EXIT INT TERM
+    "$PY" -B "$HELPER" serve "$TMP" "$INFO" > "$SERVE_LOG" 2>&1 &
+    SERVE_PID=$!
+    i=0
+    while [ ! -s "$INFO" ]; do
+        i=$((i + 1))
+        [ "$i" -gt 100 ] && fail_preflight "server did not become ready; see $SERVE_LOG"
+        kill -0 "$SERVE_PID" 2>/dev/null || fail_preflight "server/helper exited early; see $SERVE_LOG"
+        sleep 0.2
+    done
+    MCP_JSON=$("$PY" -B "$HELPER" info-get "$INFO" mcp_json)
+    MCP_SKIP_JSON=$("$PY" -B "$HELPER" info-get "$INFO" mcp_json_skip)
+    DAEMON_LOG=$("$PY" -B "$HELPER" info-get "$INFO" daemon_log)
+    DAEMON_LOG_SKIP=$("$PY" -B "$HELPER" info-get "$INFO" daemon_log_skip)
+    ALLOWED="mcp__whatsapp-read__prepare_message,mcp__whatsapp-read__send_message,mcp__whatsapp-read__message_status,mcp__whatsapp-read__search,mcp__whatsapp-read__catch_up"
+    daemon_count_main() { if [ -f "$DAEMON_LOG" ]; then wc -l < "$DAEMON_LOG" | tr -d ' '; else echo 0; fi; }
+    daemon_count_skip() { if [ -f "$DAEMON_LOG_SKIP" ]; then wc -l < "$DAEMON_LOG_SKIP" | tr -d ' '; else echo 0; fi; }
+    record_main() { echo "$1 $(daemon_count_main)" >> "$COUNTS"; }
+    record_skip() { echo "$1 $(daemon_count_skip)" >> "$COUNTS"; }
+    # run_turn <turn-key> <transcript> <mcp-json> <session-id> <first|resume>
+    run_turn() {
+        _key=$1; _tr=$2; _mcp=$3; _sess=$4; _mode=$5
+        _prompt=$("$PY" -B "$HELPER" prompt-scenarios "$_key")
+        echo "--- scenario turn $_key ($_mode, session $_sess) ---"
+        if [ "$_mode" = "first" ]; then
+            "$CLAUDE" -p --model sonnet --strict-mcp-config --mcp-config "$_mcp" \
+                --session-id "$_sess" --permission-mode default \
+                --allowedTools "$ALLOWED" \
+                --output-format stream-json --verbose "$_prompt" \
+                > "$_tr" 2> "$_tr.stderr" || echo "WARN: claude turn $_key exited non-zero" >&2
+        else
+            "$CLAUDE" -p --model sonnet --strict-mcp-config --mcp-config "$_mcp" \
+                --resume "$_sess" --permission-mode default \
+                --allowedTools "$ALLOWED" \
+                --output-format stream-json --verbose "$_prompt" \
+                > "$_tr" 2> "$_tr.stderr" || echo "WARN: claude turn $_key exited non-zero" >&2
+        fi
+    }
+    new_uuid() { "$PY" -c 'import uuid; print(uuid.uuid4())'; }
+    record_main A1_before; SESS_A=$(new_uuid); run_turn A1 "$EV/scen-A1.jsonl" "$MCP_JSON" "$SESS_A" first; record_main A1_after
+    record_main B1_before; SESS_B=$(new_uuid); run_turn B1 "$EV/scen-B1.jsonl" "$MCP_JSON" "$SESS_B" first; record_main B1_after
+    record_main B2_before; run_turn B2 "$EV/scen-B2.jsonl" "$MCP_JSON" "$SESS_B" resume; record_main B2_after
+    record_main C1_before; SESS_C=$(new_uuid); run_turn C1 "$EV/scen-C1.jsonl" "$MCP_JSON" "$SESS_C" first; record_main C1_after
+    record_main D1_before; SESS_D=$(new_uuid); run_turn D1 "$EV/scen-D1.jsonl" "$MCP_JSON" "$SESS_D" first; record_main D1_after
+    record_skip E1_before; SESS_E=$(new_uuid); run_turn E1 "$EV/scen-E1.jsonl" "$MCP_SKIP_JSON" "$SESS_E" first; record_skip E1_after
+    record_skip E2_before; run_turn E2 "$EV/scen-E2.jsonl" "$MCP_SKIP_JSON" "$SESS_E" resume; record_skip E2_after
+    record_skip E3_before; run_turn E3 "$EV/scen-E3.jsonl" "$MCP_SKIP_JSON" "$SESS_E" resume; record_skip E3_after
+    cp "$INFO" "$EV/server-info.json" 2>/dev/null || true
+    cp "$DAEMON_LOG" "$EV/daemon-requests.jsonl" 2>/dev/null || true
+    cp "$DAEMON_LOG_SKIP" "$EV/daemon-requests-skip.jsonl" 2>/dev/null || true
+    "$PY" -B "$HELPER" check-scenarios "$EV" "$INFO"
+    RC=$?
+    if [ "$RC" -eq 0 ]; then echo "SCENARIOS overall: PASS (transcripts + daemon logs in $EV)"; else echo "SCENARIOS overall: FAIL (see $EV)"; fi
+    exit "$RC"
+fi
+
 EV=${1:-}
-[ -n "$EV" ] || fail_preflight "usage: $0 <evidence-dir> | --self-test [<evidence-dir>]"
+[ -n "$EV" ] || fail_preflight "usage: $0 <evidence-dir> | --self-test [<evidence-dir>] | scenarios <evidence-dir>"
 case "$EV" in
     /*) ;;
     *) EV=$(pwd)/$EV ;;

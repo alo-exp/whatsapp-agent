@@ -1496,6 +1496,75 @@ class SkipModeTests(TrustedCase):
         self.assertEqual(self.daemon.connections, 0)
 
 
+
+    # --- exL (E1): rejection reason names the accepted forms; a lone
+    # draft_id (the observed E1 model call) must be one deterministic
+    # correction away, still pre-intent with no daemon connect. ---
+    def test_send_invalid_arguments_reason_names_accepted_forms_skip_on(self):
+        p0 = self.prepare_ok()
+        variants = (
+            {"draft_id": p0["draft_id"]},
+            {"draft_id": p0["draft_id"], "text_sha256": p0["text_sha256"],
+             "extra": 1},
+            {},
+            {"recipient": DM_JID},
+            {"recipient": DM_JID, "text": "hi", "draft_id": p0["draft_id"]},
+            {"recipient": 5, "text": "hi"},
+        )
+        for args in variants:
+            payload, is_err = self.call("send_message", args,
+                                        settings=self.settings(skip=True))
+            self.assertTrue(is_err, (args, payload))
+            self.assertEqual(payload["code"], "invalid_arguments",
+                             (args, payload))
+            self.assertIn("draft_id and text_sha256", payload["reason"],
+                          (args, payload))
+            self.assertIn("recipient and text", payload["reason"],
+                          (args, payload))
+        self.assertEqual(self.daemon.connections, 0)
+        self.assertNotIn("intent-" + p0["draft_id"] + ".json",
+                         self.journal_files())
+
+    def test_send_invalid_arguments_reason_names_accepted_forms_skip_off(self):
+        p0 = self.prepare_ok()
+        variants = (
+            {"draft_id": p0["draft_id"]},
+            {},
+            {"draft_id": p0["draft_id"], "text_sha256": 5},
+        )
+        for args in variants:
+            payload, is_err = self.call("send_message", args,
+                                        settings=self.settings(skip=False))
+            self.assertTrue(is_err, (args, payload))
+            self.assertEqual(payload["code"], "invalid_arguments",
+                             (args, payload))
+            self.assertIn("draft_id and text_sha256", payload["reason"],
+                          (args, payload))
+            self.assertNotIn("recipient and text", payload["reason"],
+                             (args, payload))
+        self.assertEqual(self.daemon.connections, 0)
+        self.assertNotIn("intent-" + p0["draft_id"] + ".json",
+                         self.journal_files())
+
+    def test_skip_on_lone_draft_id_then_single_correction_succeeds(self):
+        self.daemon.set_handler(ok_handler(to=DM_JID))
+        p0 = self.prepare_ok()
+        payload, is_err = self.call("send_message",
+                                    {"draft_id": p0["draft_id"]},
+                                    settings=self.settings(skip=True))
+        self.assertTrue(is_err, payload)
+        self.assertEqual(payload["code"], "invalid_arguments", payload)
+        self.assertEqual(self.daemon.connections, 0)
+        self.assertNotIn("intent-" + p0["draft_id"] + ".json",
+                         self.journal_files())
+        payload2, is_err2 = self.call(
+            "send_message",
+            {"draft_id": p0["draft_id"], "text_sha256": p0["text_sha256"]},
+            settings=self.settings(skip=True))
+        self.assertFalse(is_err2, payload2)
+        self.assertEqual(payload2["status"], "accepted", payload2)
+        self.assertEqual(self.daemon.connections, 1)
+
 # ================================================================= sweep / concurrency / misc
 class SweepTests(TrustedCase):
     def test_prepare_sweeps_expired_and_result_drafts(self):
