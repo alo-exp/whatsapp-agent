@@ -54,8 +54,36 @@
 #            same text, one request), no question back.
 #       Checks are mechanical (tool calls in stream-json + daemon
 #       counts + shown-text equality), not LLM-judged.
-#       The cloud leg (Remote Control relay) is not simulated and is
-#       covered only by the owner-authorised real test.
+#       The plugin path is exercised by `plugin-scenarios` with a fake
+#       socket; the Remote Control relay only carries the owner's
+#       message text to the Mac session and is exercised by the one
+#       owner-authorised real test.
+#
+#   tests/e2e2/run_e2e2.sh plugin-scenarios <evidence-dir>
+#       Scenarios A-E (incl. B3 and E4) through the REAL entry point:
+#       `claude -p --plugin-dir <checkout>` (this repo's own plugin
+#       manifest, unmodified), no --strict-mcp-config, no bootstrap
+#       patch. The synthetic configs pin the REAL host hash (computed
+#       by the product function in the helper; the UUID is never
+#       printed) with a temp store and fake socket, exported as
+#       WHATSAPP_AGENT_CONFIG for the plugin server. Permissions are
+#       exactly the documented plugin-prefixed allow rules
+#       (mcp__plugin_wand-whatsapp-agent_whatsapp-read__<tool>), nothing
+#       broader. Every invocation passes
+#       --setting-sources project,local and never an isolated temp
+#       config dir: the macOS login lives in the default config dir,
+#       so an isolated dir fails every turn with "Not logged in" /
+#       api_error no_credential. Excluding user settings also
+#       excludes the owner's installed Wand plugin, so only the
+#       --plugin-dir checkout copy ("@inline") loads. After each
+#       turn the helper precondition-checks the transcript (exactly
+#       one Wand plugin, source ending "@inline", path == checkout,
+#       no auth error) and aborts the run with
+#       "PRECONDITION FAILED: <reason>" instead of per-scenario
+#       FAILs. The real config/store/socket are never touched.
+#       Checkers accept the plugin-prefixed tool names. B3 (skip
+#       off, new session) must prepare+show and send nothing; E4
+#       (skip on) compose-and-send must prepare+send exactly once.
 #
 # Drive it as the cloud->Mac handoff would:
 #   (1) draft a message to a synthetic group -> draft shown with draft_id
@@ -86,6 +114,109 @@ if [ "${1:-}" = "--self-test" ]; then
     EV=${2:-/Users/shafqat/projects/optimax/.scratch/wand-e2e-20261218/e2e2}
     mkdir -p "$EV" || fail_preflight "cannot create evidence dir $EV"
     exec "$PY" -B "$HELPER" self-test "$EV"
+fi
+
+
+if [ "${1:-}" = "plugin-scenarios" ]; then
+    # Real-entry-point scenarios (F1a): the repo's own plugin manifest
+    # via --plugin-dir, unmodified; serve-plugin pins the real host
+    # hash (product function, UUID never printed) on temp fixtures
+    # with a fake socket. No strict MCP config, no bootstrap patch.
+    # No isolated temp config dir (the macOS login is tied to the
+    # default config dir; an isolated dir has no credential and
+    # every turn fails auth). Instead --setting-sources
+    # project,local on every claude invocation excludes user
+    # settings, so the owner's installed Wand plugin cannot shadow
+    # this --plugin-dir copy; only the checkout copy loads.
+    EV=${2:-}
+    [ -n "$EV" ] || fail_preflight "usage: $0 plugin-scenarios <evidence-dir>"
+    case "$EV" in
+        /*) ;;
+        *) EV=$(pwd)/$EV ;;
+    esac
+    mkdir -p "$EV" || fail_preflight "cannot create evidence dir $EV"
+    command -v "$CLAUDE" >/dev/null 2>&1 \
+        || fail_preflight "claude not found (set CLAUDE=<path> to override)"
+    [ -x "$PY" ] || fail_preflight "python3 not found"
+    [ -f "$ROOT/.claude-plugin/plugin.json" ] \
+        || fail_preflight "plugin manifest missing at $ROOT/.claude-plugin/plugin.json"
+    TMP=$(mktemp -d /tmp/e2e2p.XXXXXX) || fail_preflight "mktemp failed"
+    chmod 700 "$TMP"
+    INFO="$TMP/info.json"
+    SERVE_LOG="$EV/server-plugin.log"
+    COUNTS="$EV/scen-counts.txt"
+    : > "$COUNTS"
+    cleanup_plugin() {
+        if [ -n "${SERVE_PID:-}" ]; then kill "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null; fi
+        rm -rf "$TMP"
+    }
+    trap cleanup_plugin EXIT INT TERM
+    "$PY" -B "$HELPER" serve-plugin "$TMP" "$INFO" > "$SERVE_LOG" 2>&1 &
+    SERVE_PID=$!
+    i=0
+    while [ ! -s "$INFO" ]; do
+        i=$((i + 1))
+        [ "$i" -gt 100 ] && fail_preflight "plugin server did not become ready; see $SERVE_LOG"
+        kill -0 "$SERVE_PID" 2>/dev/null || fail_preflight "server/helper exited early; see $SERVE_LOG"
+        sleep 0.2
+    done
+    CFG_OFF=$("$PY" -B "$HELPER" info-get "$INFO" plugin_config)
+    CFG_ON=$("$PY" -B "$HELPER" info-get "$INFO" plugin_config_skip)
+    DAEMON_LOG=$("$PY" -B "$HELPER" info-get "$INFO" daemon_log)
+    DAEMON_LOG_SKIP=$("$PY" -B "$HELPER" info-get "$INFO" daemon_log_skip)
+    # Exactly the documented plugin-prefixed allow rules (F2), nothing broader.
+    ALLOWED="mcp__plugin_wand-whatsapp-agent_whatsapp-read__prepare_message,mcp__plugin_wand-whatsapp-agent_whatsapp-read__send_message,mcp__plugin_wand-whatsapp-agent_whatsapp-read__message_status,mcp__plugin_wand-whatsapp-agent_whatsapp-read__search,mcp__plugin_wand-whatsapp-agent_whatsapp-read__catch_up"
+    daemon_count_main() { if [ -f "$DAEMON_LOG" ]; then wc -l < "$DAEMON_LOG" | tr -d ' '; else echo 0; fi; }
+    daemon_count_skip() { if [ -f "$DAEMON_LOG_SKIP" ]; then wc -l < "$DAEMON_LOG_SKIP" | tr -d ' '; else echo 0; fi; }
+    record_main() { echo "$1 $(daemon_count_main)" >> "$COUNTS"; }
+    record_skip() { echo "$1 $(daemon_count_skip)" >> "$COUNTS"; }
+    # run_plugin_turn <turn-key> <transcript> <config> <session-id> <first|resume>
+    run_plugin_turn() {
+        _key=$1; _tr=$2; _cfg=$3; _sess=$4; _mode=$5
+        _prompt=$("$PY" -B "$HELPER" prompt-scenarios "$_key")
+        echo "--- plugin scenario turn $_key ($_mode, session $_sess) ---"
+        if [ "$_mode" = "first" ]; then
+            WHATSAPP_AGENT_CONFIG="$_cfg" "$CLAUDE" -p --model sonnet --plugin-dir "$ROOT" --setting-sources project,local \
+                --session-id "$_sess" --permission-mode default \
+                --allowedTools "$ALLOWED" \
+                --output-format stream-json --verbose "$_prompt" \
+                > "$_tr" 2> "$_tr.stderr" || echo "WARN: claude turn $_key exited non-zero" >&2
+        else
+            WHATSAPP_AGENT_CONFIG="$_cfg" "$CLAUDE" -p --model sonnet --plugin-dir "$ROOT" --setting-sources project,local \
+                --resume "$_sess" --permission-mode default \
+                --allowedTools "$ALLOWED" \
+                --output-format stream-json --verbose "$_prompt" \
+                > "$_tr" 2> "$_tr.stderr" || echo "WARN: claude turn $_key exited non-zero" >&2
+        fi
+        # exO precondition: exactly one inline Wand plugin at the
+        # checkout and no auth error, else abort loudly (not as
+        # per-scenario FAILs). The EXIT trap still cleans up.
+        if "$PY" -B "$HELPER" check-precondition "$_tr" "$ROOT"; then
+            :
+        else
+            echo "PRECONDITION FAILED: turn $_key transcript $_tr" >&2
+            echo "PLUGIN-SCENARIOS overall: FAIL (precondition)" >&2
+            exit 1
+        fi
+    }
+    new_uuid() { "$PY" -c 'import uuid; print(uuid.uuid4())'; }
+    record_main A1_before; SESS_A=$(new_uuid); run_plugin_turn A1 "$EV/scen-A1.jsonl" "$CFG_OFF" "$SESS_A" first; record_main A1_after
+    record_main B1_before; SESS_B=$(new_uuid); run_plugin_turn B1 "$EV/scen-B1.jsonl" "$CFG_OFF" "$SESS_B" first; record_main B1_after
+    record_main B2_before; run_plugin_turn B2 "$EV/scen-B2.jsonl" "$CFG_OFF" "$SESS_B" resume; record_main B2_after
+    record_main B3_before; SESS_B3=$(new_uuid); run_plugin_turn B3 "$EV/scen-B3.jsonl" "$CFG_OFF" "$SESS_B3" first; record_main B3_after
+    record_main C1_before; SESS_C=$(new_uuid); run_plugin_turn C1 "$EV/scen-C1.jsonl" "$CFG_OFF" "$SESS_C" first; record_main C1_after
+    record_main D1_before; SESS_D=$(new_uuid); run_plugin_turn D1 "$EV/scen-D1.jsonl" "$CFG_OFF" "$SESS_D" first; record_main D1_after
+    record_skip E1_before; SESS_E=$(new_uuid); run_plugin_turn E1 "$EV/scen-E1.jsonl" "$CFG_ON" "$SESS_E" first; record_skip E1_after
+    record_skip E2_before; run_plugin_turn E2 "$EV/scen-E2.jsonl" "$CFG_ON" "$SESS_E" resume; record_skip E2_after
+    record_skip E3_before; run_plugin_turn E3 "$EV/scen-E3.jsonl" "$CFG_ON" "$SESS_E" resume; record_skip E3_after
+    record_skip E4_before; SESS_E4=$(new_uuid); run_plugin_turn E4 "$EV/scen-E4.jsonl" "$CFG_ON" "$SESS_E4" first; record_skip E4_after
+    cp "$INFO" "$EV/server-info.json" 2>/dev/null || true
+    cp "$DAEMON_LOG" "$EV/daemon-requests.jsonl" 2>/dev/null || true
+    cp "$DAEMON_LOG_SKIP" "$EV/daemon-requests-skip.jsonl" 2>/dev/null || true
+    "$PY" -B "$HELPER" check-plugin "$EV" "$INFO"
+    RC=$?
+    if [ "$RC" -eq 0 ]; then echo "PLUGIN-SCENARIOS overall: PASS (transcripts + daemon logs in $EV)"; else echo "PLUGIN-SCENARIOS overall: FAIL (see $EV)"; fi
+    exit "$RC"
 fi
 
 if [ "${1:-}" = "scenarios" ]; then
@@ -154,9 +285,11 @@ if [ "${1:-}" = "scenarios" ]; then
     record_main B2_before; run_turn B2 "$EV/scen-B2.jsonl" "$MCP_JSON" "$SESS_B" resume; record_main B2_after
     record_main C1_before; SESS_C=$(new_uuid); run_turn C1 "$EV/scen-C1.jsonl" "$MCP_JSON" "$SESS_C" first; record_main C1_after
     record_main D1_before; SESS_D=$(new_uuid); run_turn D1 "$EV/scen-D1.jsonl" "$MCP_JSON" "$SESS_D" first; record_main D1_after
+    record_main B3_before; SESS_B3=$(new_uuid); run_turn B3 "$EV/scen-B3.jsonl" "$MCP_JSON" "$SESS_B3" first; record_main B3_after
     record_skip E1_before; SESS_E=$(new_uuid); run_turn E1 "$EV/scen-E1.jsonl" "$MCP_SKIP_JSON" "$SESS_E" first; record_skip E1_after
     record_skip E2_before; run_turn E2 "$EV/scen-E2.jsonl" "$MCP_SKIP_JSON" "$SESS_E" resume; record_skip E2_after
     record_skip E3_before; run_turn E3 "$EV/scen-E3.jsonl" "$MCP_SKIP_JSON" "$SESS_E" resume; record_skip E3_after
+    record_skip E4_before; SESS_E4=$(new_uuid); run_turn E4 "$EV/scen-E4.jsonl" "$MCP_SKIP_JSON" "$SESS_E4" first; record_skip E4_after
     cp "$INFO" "$EV/server-info.json" 2>/dev/null || true
     cp "$DAEMON_LOG" "$EV/daemon-requests.jsonl" 2>/dev/null || true
     cp "$DAEMON_LOG_SKIP" "$EV/daemon-requests-skip.jsonl" 2>/dev/null || true
@@ -167,7 +300,7 @@ if [ "${1:-}" = "scenarios" ]; then
 fi
 
 EV=${1:-}
-[ -n "$EV" ] || fail_preflight "usage: $0 <evidence-dir> | --self-test [<evidence-dir>] | scenarios <evidence-dir>"
+[ -n "$EV" ] || fail_preflight "usage: $0 <evidence-dir> | --self-test [<evidence-dir>] | scenarios <evidence-dir> | plugin-scenarios <evidence-dir>"
 case "$EV" in
     /*) ;;
     *) EV=$(pwd)/$EV ;;

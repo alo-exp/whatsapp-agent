@@ -100,6 +100,12 @@ def bootstrap_patched(uuid_value=UUID_UPPER, extra_lines=()):
     return [sys.executable, "-I", "-B", "-c", "\n".join(lines) + "\n"]
 
 
+def bootstrap_plugin_entry():
+    """argv for the shipped plugin entry point, unmodified (F1a):
+    python3 -I -B <root>/whatsapp_read.py, exactly as plugin.json runs it."""
+    return [sys.executable, "-I", "-B", str(ROOT / "whatsapp_read.py")]
+
+
 def bootstrap_unpatched():
     """Negative control: the real entry point, no patch of any kind."""
     return [sys.executable, "-I", "-B", str(ROOT / "whatsapp_read.py")]
@@ -304,7 +310,7 @@ class StdioMcpClient(object):
 class E2eFixture(object):
     """Temp store + WAL DB + fake daemon + synthetic trusted config."""
 
-    def __init__(self, skip_draft=False):
+    def __init__(self, skip_draft=False, host_uuid_text=None):
         self.root = Path(tempfile.mkdtemp(dir="/tmp", prefix="wc2-"))
         self._closed = False
         os.chmod(str(self.root), 0o700)
@@ -336,7 +342,8 @@ class E2eFixture(object):
             {"entries": [{"jid": GROUP_JID, "name": "Example Group"}]}))
         self.scope.chmod(0o600)
         self.config = self.root / "agent-config.json"
-        self.write_config(skip_draft=skip_draft)
+        self.write_config(skip_draft=skip_draft,
+                            host_uuid_text=host_uuid_text)
         self.stderr_path = self.root / "server-stderr.log"
         self.stderr_path.chmod(0o600) if self.stderr_path.exists() else None
 
@@ -369,7 +376,7 @@ class E2eFixture(object):
             if p.exists():
                 os.chmod(str(p), 0o600)
 
-    def write_config(self, skip_draft=False):
+    def write_config(self, skip_draft=False, host_uuid_text=None):
         value = {
             "store": str(self.store),
             "wacli": "/usr/bin/true",
@@ -380,7 +387,9 @@ class E2eFixture(object):
             "acknowledgment_owner": "primary",
             "trusted_session": {
                 "enabled": True,
-                "host_uuid_sha256": host_hash(),
+                "host_uuid_sha256": host_hash(
+                    UUID_UPPER if host_uuid_text is None
+                    else host_uuid_text),
                 "journal_dir": str(self.journal),
                 "skip_draft": bool(skip_draft),
             },

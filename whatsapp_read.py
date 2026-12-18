@@ -352,7 +352,7 @@ def main():
                 _init_result = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "whatsapp-read", "version": "0.4.0"}}
                 _trusted_init = _trusted_extension()
                 if _trusted_init is not None:
-                    _init_result["instructions"] = _trusted_init[0].INSTRUCTIONS
+                    _init_result["instructions"] = _trusted_init[0].instructions_for(_trusted_init[1])
                 _send({"jsonrpc": "2.0", "id": rid, "result": _init_result})
             elif method == "ping":
                 _send({"jsonrpc": "2.0", "id": rid, "result": {}})

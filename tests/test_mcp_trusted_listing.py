@@ -503,7 +503,10 @@ class TrustedListingTests(unittest.TestCase):
             [("initialize", {}), ("tools/list", {})], config=self.fx.config)
         self.assert_trusted_listed(listing)
         result_on = init_on["result"]
-        self.assertEqual(result_on["instructions"], _wt.INSTRUCTIONS)
+        self.assertEqual(result_on["instructions"], _wt.INSTRUCTIONS if not getattr(
+            _wt, "instructions_for", None) else _wt.instructions_for(
+                type("S", (), {"trusted_session": type(
+                    "T", (), {"skip_draft": False})()})()))
         self.assertEqual(set(result_on),
                          {"protocolVersion", "capabilities", "serverInfo", "instructions"})
         # Off (no trusted block): byte-identical to the pre-exM result.
@@ -647,8 +650,14 @@ class TrustedAnnotationsTests(unittest.TestCase):
             "Sends once. If the outcome is uncertain, never call again for this recipient/text; report the draft_id and outcome to the owner and use message_status. If the outcome is not_sent, report it to the owner. Under the same owner instruction you may prepare one new draft for the same recipient and text and send it once, and you must report both draft_ids. Never resend after a second not_sent without a new owner instruction. If the draft expired, prepare it again and show it before sending, unless the owner dictated the exact text.")
         self.assertEqual(
             on["send_message"]["description"],
-            off["send_message"]["description"] + " skip_draft removes draft review only; send only on the owner's explicit instruction or an automation the owner pre-approved in Claude."
+            off["send_message"]["description"] + " skip_draft is on: if the owner asked you to compose the wording and send it, prepare it and send without waiting for a separate 'send it' (still show/report what was sent afterwards), and if the owner asked only for a draft, show the draft and wait."
+            + " send only on the owner's explicit instruction or an automation the owner pre-approved in Claude."
             + " In skip mode send_message accepts exactly two argument forms: draft_id and text_sha256, or recipient and text; nothing else is valid.")
+        # F3: skip-on prepare description differs from off-mode.
+        self.assertNotEqual(on["prepare_message"]["description"],
+                            off["prepare_message"]["description"])
+        self.assertIn("write the wording and send it",
+                      on["prepare_message"]["description"])
         # exL (E1): the two skip-mode forms are stated in prose, not via
         # top-level oneOf/anyOf (often rejected by MCP clients; the
         # Claude Code client is not verified to accept it, so the
