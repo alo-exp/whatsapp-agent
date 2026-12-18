@@ -1087,7 +1087,7 @@ class OutcomeTests(TrustedCase):
             (err_handler("some other daemon failure"), "uncertain", "daemon_error",
              {"status", "draft_id", "code", "error"}),
             (ok_handler(to="123@g.us"), "uncertain", "receipt_unverified",
-             None),
+             {"status", "draft_id", "code", "message_id", "to"}),
         ]
         for handler, status, code, want in cases:
             p, payload, _ = self._send_prepared(handler=handler)
@@ -1095,6 +1095,12 @@ class OutcomeTests(TrustedCase):
             self.assertEqual(payload["code"], code, payload)
             if want is not None:
                 self.assertEqual(set(payload), want, payload)
+            if code == "receipt_unverified":
+                # Finding 3 / ss8.5: this branch is exactly
+                # {status,draft_id,code,message_id?,to?} -- no error key.
+                self.assertEqual(payload["message_id"], MESSAGE_ID_OK, payload)
+                self.assertEqual(payload["to"], "123@g.us", payload)
+                self.assertNotIn("error", payload)
             dp, _ = self.call("send_message", {"draft_id": p["draft_id"], "text_sha256": p["text_sha256"]})
             self.assertEqual(dp, payload, (payload, dp))
             sp, _ = self.call("message_status", {"draft_id": p["draft_id"]})
@@ -1138,6 +1144,108 @@ class OutcomeTests(TrustedCase):
                 self.assertEqual(set(payload), {"status", "draft_id", "code"}, payload)
                 self.assertEqual(payload["status"], "not_sent", payload)
                 self.assertEqual(payload["code"], outcome_code, payload)
+        self.assertEqual(self.daemon.connections, 0)
+
+    def test_store_warning_only_on_accepted_fresh_dup_status(self):
+        # Finding 2 / ss8.5: store_warning is pinned only on the accepted
+        # reply. A daemon that includes it on error/not_sent/receipt
+        # replies must not leak it into fresh, duplicate or status
+        # shapes, nor into the stored result record.
+        def err_sw(error):
+            def h(conn, req):
+                return {"ok": False, "error": error, "store_warning": "w"}
+            return h
+
+        def ok_sw(to):
+            def h(conn, req):
+                return {"ok": True, "sent": True, "id": MESSAGE_ID_OK,
+                        "to": to, "store_warning": "w"}
+            return h
+
+        cases = [
+            (err_sw("request timed out in the send queue before dispatch; it was not sent"),
+             "not_sent", "queue_refused", {"status", "draft_id", "code"}),
+            (err_sw("--to is required"), "not_sent", "to_required",
+             {"status", "draft_id", "code"}),
+            (err_sw("some other daemon failure"), "uncertain", "daemon_error",
+             {"status", "draft_id", "code", "error"}),
+            (err_sw("failed after dispatch; may still have gone through"),
+             "uncertain", "daemon_error",
+             {"status", "draft_id", "code", "error"}),
+            (ok_sw("123@g.us"), "uncertain", "receipt_unverified",
+             {"status", "draft_id", "code", "message_id", "to"}),
+        ]
+        for handler, status, code, want in cases:
+            p, payload, is_err = self._send_prepared(handler=handler)
+            self.assertFalse(is_err, payload)
+            self.assertEqual(payload["status"], status, payload)
+            self.assertEqual(payload["code"], code, payload)
+            self.assertEqual(set(payload), want, payload)
+            self.assertNotIn("store_warning", payload)
+            rec = self.read_record("result-" + p["draft_id"] + ".json")
+            self.assertNotIn("store_warning", rec)
+            dp, _ = self.call("send_message",
+                              {"draft_id": p["draft_id"],
+                               "text_sha256": p["text_sha256"]})
+            self.assertEqual(dp, payload, dp)
+            sp, _ = self.call("message_status", {"draft_id": p["draft_id"]})
+            self.assertEqual(sp, payload, sp)
+        # Positive control: accepted still carries store_warning.
+        p, payload, _ = self._send_prepared(handler=ok_sw(DM_JID))
+        self.assertEqual(payload["status"], "accepted", payload)
+        self.assertEqual(payload["store_warning"], "w", payload)
+        self.assertEqual(set(payload),
+                         {"status", "draft_id", "message_id", "to",
+                          "meaning", "store_warning"}, payload)
+        dp, _ = self.call("send_message",
+                          {"draft_id": p["draft_id"],
+                           "text_sha256": p["text_sha256"]})
+        self.assertEqual(dp, payload, dp)
+        sp, _ = self.call("message_status", {"draft_id": p["draft_id"]})
+        self.assertEqual(sp["store_warning"], "w", sp)
+        self.assertEqual(set(sp), {"status", "draft_id", "message_id", "to",
+                                   "store_warning"}, sp)
+
+    def test_stored_store_warning_not_reemitted_for_nonaccepted(self):
+        # Rebuild side of Finding 2: a stored record carrying
+        # store_warning for a non-accepted outcome must rebuild exactly
+        # like the fresh ss8.5 shape for that branch (no store_warning).
+        cases = [
+            ("not_sent", "queue_refused", {},
+             {"status", "draft_id", "code"}),
+            ("uncertain", "daemon_error", {"error": "boom"},
+             {"status", "draft_id", "code", "error"}),
+            ("uncertain", "internal_error", {},
+             {"status", "draft_id", "code"}),
+            ("uncertain", "receipt_unverified",
+             {"message_id": MESSAGE_ID_OK, "to": "123@g.us",
+              "error": "must not leak"},
+             {"status", "draft_id", "code", "message_id", "to"}),
+        ]
+        for outcome, code, extra, want in cases:
+            rec = self.make_draft_record()
+            did = rec["draft_id"]
+            self.write_record("draft-" + did + ".json", rec)
+            self.write_record("intent-" + did + ".json",
+                              {"draft_id": did, "jid": rec["jid"],
+                               "type": rec["type"],
+                               "text_sha256": rec["text_sha256"],
+                               "created_at": rec["created_at"]})
+            result = {"draft_id": did, "jid": rec["jid"], "type": rec["type"],
+                      "text_sha256": rec["text_sha256"],
+                      "created_at": rec["created_at"], "outcome": outcome,
+                      "code": code, "store_warning": "leak"}
+            result.update(extra)
+            self.write_record("result-" + did + ".json", result)
+            for payload, _ in (
+                    self.call("message_status", {"draft_id": did}),
+                    self.call("send_message",
+                              {"draft_id": did,
+                               "text_sha256": rec["text_sha256"]})):
+                self.assertEqual(set(payload), want, payload)
+                self.assertEqual(payload["status"], outcome, payload)
+                self.assertEqual(payload["code"], code, payload)
+                self.assertNotIn("store_warning", payload)
         self.assertEqual(self.daemon.connections, 0)
 
     def test_injected_exception_after_connect_uncertain_with_draft_id(self):
@@ -1225,6 +1333,86 @@ class OutcomeTests(TrustedCase):
         self.assertEqual(dp, payload, dp)
         sp, _ = self.call("message_status", {"draft_id": p["draft_id"]})
         self.assertEqual(sp, payload, sp)
+
+
+    def test_intent_create_oserror_preintent_rejected_not_uncertain(self):
+        # Finding 1 / ss8.2+ss8.3+ss4: Journal.create(intent) raising a
+        # non-EEXIST OSError happens before any intent exists and before
+        # any connect, so it is a pre-intent rejection (is_error=true),
+        # never the post-intent uncertain/internal_error shape. The
+        # draft stays usable and a corrected retry succeeds.
+        import guarded_journal
+        orig_create = guarded_journal.Journal.create
+
+        def flaky(journal_self, name, record):
+            if name.startswith("intent-"):
+                raise OSError("intent create failed (simulated)")
+            return orig_create(journal_self, name, record)
+
+        guarded_journal.Journal.create = flaky
+        self.addCleanup(
+            lambda: setattr(guarded_journal.Journal, "create", orig_create))
+        self.daemon.set_handler(ok_handler(to=DM_JID))
+        p = self.prepare_ok()
+        payload, is_err = self.call(
+            "send_message",
+            {"draft_id": p["draft_id"], "text_sha256": p["text_sha256"]})
+        guarded_journal.Journal.create = orig_create
+        self.assertTrue(is_err, payload)
+        self.assertEqual(payload,
+                         {"status": "rejected", "code": "store_unavailable",
+                          "reason": "store_unavailable",
+                          "draft_id": p["draft_id"]})
+        self.assertEqual(self.daemon.connections, 0)
+        self.assertEqual(self.journal_files(),
+                         ["draft-" + p["draft_id"] + ".json"])
+        sp, _ = self.call("message_status", {"draft_id": p["draft_id"]})
+        self.assertEqual(sp, {"status": "draft", "draft_id": p["draft_id"],
+                              "expires_at": int(NOW0) + 900})
+        payload2, is_err2 = self.call(
+            "send_message",
+            {"draft_id": p["draft_id"], "text_sha256": p["text_sha256"]})
+        self.assertFalse(is_err2, payload2)
+        self.assertEqual(payload2["status"], "accepted", payload2)
+        self.assertEqual(self.daemon.connections, 1)
+
+    def test_lookup_exception_preintent_rejected_not_uncertain(self):
+        # Finding 1 (generic pre-intent arm): an exception from the ss8.1
+        # lookup, before any intent exists, is likewise a ss8.2
+        # rejection, not uncertain/internal_error.
+        self.daemon.set_handler(ok_handler(to=DM_JID))
+        p = self.prepare_ok()
+        orig_lookup = wand_trusted_send._lookup
+
+        def boom(journal, draft_id):
+            raise RuntimeError("lookup failed (simulated)")
+
+        wand_trusted_send._lookup = boom
+        self.addCleanup(
+            lambda: setattr(wand_trusted_send, "_lookup", orig_lookup))
+        try:
+            payload, is_err = self.call(
+                "send_message",
+                {"draft_id": p["draft_id"], "text_sha256": p["text_sha256"]})
+        finally:
+            wand_trusted_send._lookup = orig_lookup
+        self.assertTrue(is_err, payload)
+        self.assertEqual(payload,
+                         {"status": "rejected", "code": "store_unavailable",
+                          "reason": "store_unavailable",
+                          "draft_id": p["draft_id"]})
+        self.assertEqual(self.daemon.connections, 0)
+        self.assertEqual(self.journal_files(),
+                         ["draft-" + p["draft_id"] + ".json"])
+        sp, _ = self.call("message_status", {"draft_id": p["draft_id"]})
+        self.assertEqual(sp, {"status": "draft", "draft_id": p["draft_id"],
+                              "expires_at": int(NOW0) + 900})
+        payload2, is_err2 = self.call(
+            "send_message",
+            {"draft_id": p["draft_id"], "text_sha256": p["text_sha256"]})
+        self.assertFalse(is_err2, payload2)
+        self.assertEqual(payload2["status"], "accepted", payload2)
+        self.assertEqual(self.daemon.connections, 1)
 
 
 # ================================================================= skip mode / T4

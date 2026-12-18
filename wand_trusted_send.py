@@ -501,6 +501,8 @@ def _result_payload_from_record(rec, draft_id):
     uncertain/receipt_unverified carrying them). A hand-crafted record
     with outcome=not_sent+error therefore rebuilds exactly like a fresh
     not_sent reply.
+    Finding 2: ``store_warning`` only for accepted (the only branch
+    ss8.5 pins it on).
     """
     outcome = rec.get("outcome")
     payload = {"status": outcome, "draft_id": draft_id}
@@ -524,8 +526,9 @@ def _result_payload_from_record(rec, draft_id):
                 payload["message_id"] = rec["message_id"]
             if isinstance(rec.get("to"), str):
                 payload["to"] = rec["to"]
-    if isinstance(rec.get("store_warning"), str):
-        payload["store_warning"] = rec["store_warning"]
+    # Finding 2 (ss8.5/ss8.1): store_warning is pinned only on the
+    # accepted reply. Never re-emit a stored store_warning for a
+    # not_sent or uncertain outcome, however it got into the record.
     return payload
 
 
@@ -576,6 +579,10 @@ def _classify_daemon_reply(reply, rec):
 
     Returns (outcome_dict_without_draft_id, ) where outcome has status
     plus code/error/message_id/to/recipient_rewritten/store_warning?
+    Finding 2: ``store_warning`` is attached only where \u00a78.5 pins it --
+    the accepted reply. Every not_sent/uncertain branch drops it,
+    matching the duplicate/status rebuild in
+    ``_result_payload_from_record`` and the \u00a77.3 record.
     """
     store_warning = None
     sw = reply.get("store_warning") if isinstance(reply, dict) else None
@@ -583,12 +590,13 @@ def _classify_daemon_reply(reply, rec):
         store_warning = _truncate_printable(sw, 200)
 
     def with_sw(d):
+        # Accepted-only helper (Finding 2): never call for other branches.
         if store_warning is not None:
             d["store_warning"] = store_warning
         return d
 
     if not isinstance(reply, dict):
-        return with_sw({"status": "uncertain", "code": "internal_error"})
+        return {"status": "uncertain", "code": "internal_error"}
 
     if reply.get("ok") is True:
         # Accepted iff sent is True, id fullmatches, and `to` passes.
@@ -618,27 +626,27 @@ def _classify_daemon_reply(reply, rec):
             out["message_id"] = mid
         if isinstance(to, str):
             out["to"] = _to_128_bytes(to)
-        return with_sw(out)
+        return out
 
     # ok is not True: ordered procedure (§8.5).
     error = reply.get("error")
     err_text = error if isinstance(error, str) else ""
     # (i) uncertain markers first.
     if "may still have gone through" in err_text or "after dispatch" in err_text:
-        return with_sw({"status": "uncertain", "code": "daemon_error",
-                        "error": _truncate_printable(err_text, 200)})
+        return {"status": "uncertain", "code": "daemon_error",
+                "error": _truncate_printable(err_text, 200)}
     # (ii) exact queue-refusal strings.
     if err_text in _QUEUE_REFUSALS:
-        return with_sw({"status": "not_sent", "code": "queue_refused"})
+        return {"status": "not_sent", "code": "queue_refused"}
     # (iii) startswith literals with pinned codes.
     for prefix, code in _PREFIX_CODES:
         if err_text.startswith(prefix):
-            return with_sw({"status": "not_sent", "code": code})
+            return {"status": "not_sent", "code": code}
     # (iv) anything else -> uncertain daemon_error.
     out = {"status": "uncertain", "code": "daemon_error"}
     if err_text:
         out["error"] = _truncate_printable(err_text, 200)
-    return with_sw(out)
+    return out
 
 
 def _dm_receipt_to_ok(to):
@@ -801,6 +809,24 @@ def _send_flow(settings, args, now_s, resolver):
             if kind2 == "result":
                 return _duplicate_reply(found2, draft_id), False
             return {"status": "uncertain", "draft_id": draft_id}, False
+        except Exception:
+            # Finding 1 (ss4/ss8.2/ss8.3): a non-EEXIST intent-create
+            # failure happens before the intent record exists and
+            # before any connect, so it is a pre-intent rejection --
+            # never the post-intent uncertain/internal_error shape.
+            # Fail closed only if an intent provably exists (e.g. a
+            # winner raced us and create failed another way): then
+            # re-run the ss8.1 lookup instead of connecting.
+            try:
+                if ("intent-" + draft_id + ".json") in os.listdir(journal.path):
+                    kind2, found2 = _lookup(journal, draft_id)
+                    if kind2 == "result":
+                        return _duplicate_reply(found2, draft_id), False
+                    return {"status": "uncertain", "draft_id": draft_id}, False
+            except Exception:
+                pass
+            return _reject("store_unavailable", "store_unavailable",
+                           draft_id=draft_id)
 
         # ---- past this point call() is total (§8.6a / §4 contract) ----
         outcome = None
@@ -828,29 +854,35 @@ def _send_flow(settings, args, now_s, resolver):
             reply["journal_warning"] = True
         return reply, False
     except Exception:
-        # Total-after-intent guard (Finding 1, spec \u00a74/\u00a78.6a): if an
-        # intent now exists we must not raise; report uncertain with
-        # internal_error and best-effort persist that code so duplicate /
-        # status rebuilds carry the same code. Pre-intent surprises are
-        # unreachable here in practice but fail closed the same way.
+        # Total-after-intent guard (spec ss4/ss8.6a; Finding 1): the
+        # uncertain/internal_error shape is reserved for failures after
+        # an intent record exists. If an intent file provably exists we
+        # must not raise: report uncertain with internal_error (never
+        # connecting) and best-effort persist that code so duplicate /
+        # status rebuilds carry the same code. If no intent exists the
+        # failure is pre-intent (ss8.2): the draft stays usable and the
+        # caller gets the pinned rejection instead.
+        intent_exists = False
         try:
-            if ("intent-" + draft_id + ".json") in os.listdir(journal.path):
+            intent_exists = ("intent-" + draft_id + ".json") in os.listdir(journal.path)
+        except Exception:
+            intent_exists = False
+        if intent_exists:
+            try:
                 existing = _try_read_record(journal, "result-" + draft_id + ".json",
                                               _SMALL_CAP)
-                if existing is not None:
-                    return {"status": "uncertain", "draft_id": draft_id,
-                            "code": "internal_error"}, False
-                try:
-                    _write_result(journal, rec, {"status": "uncertain",
-                                                 "code": "internal_error"})
-                except Exception:
-                    pass
-                return {"status": "uncertain", "draft_id": draft_id,
-                        "code": "internal_error"}, False
-        except Exception:
-            pass
-        return {"status": "uncertain", "draft_id": draft_id,
-                "code": "internal_error"}, False
+                if existing is None:
+                    try:
+                        _write_result(journal, rec, {"status": "uncertain",
+                                                     "code": "internal_error"})
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            return {"status": "uncertain", "draft_id": draft_id,
+                    "code": "internal_error"}, False
+        return _reject("store_unavailable", "store_unavailable",
+                       draft_id=draft_id)
     finally:
         try:
             journal_ctx.__exit__(None, None, None)
