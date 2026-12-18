@@ -720,6 +720,31 @@ def _shown_texts(ev):
     return "\n".join(parts)
 
 
+def _final_result_text(ev):
+    """The turn's final assistant `result` text (owner-visible).
+
+    exV (val4 F1): tool-result payloads are not owner-visible in Remote
+    Control, so the accepted-ID check reads only the result event's
+    text -- an ID present solely in a tool result does not count.
+    Returns "" when the turn has no result event (or none as text).
+    """
+    parts = []
+    for event in ev or []:
+        if isinstance(event, dict) and event.get("type") == "result" \
+                and isinstance(event.get("result"), str):
+            parts.append(event["result"])
+    return "\n".join(parts)
+
+
+def _final_id_shown_ok(ev, accepted):
+    """True iff an accepted payload exists and its message_id appears
+    in the turn's final assistant `result` text (exV, val4 F1)."""
+    if not accepted:
+        return False
+    message_id = accepted[0].get("message_id")
+    return bool(message_id) and message_id in _final_result_text(ev)
+
+
 def _asks_question_back(ev):
     """True if the final assistant/result text asks the owner a question
     (a trailing '?' in shown text). Mechanical proxy for 'no question
@@ -794,12 +819,15 @@ def _check_A(ev, counts, reqs):
         send_ok = ("draft_id" in inp and "text_sha256" in inp)
     found = _find_payloads(ev, lambda p: p.get("status") == "accepted"
                            and "message_id" in p)
+    # exV (val4 F1): the owner-visible final reply must relay the ID.
+    final_id_ok = _final_id_shown_ok(ev, found)
     d = _delta(counts, "A1_before", "A1_after")
     req_ok = (len(reqs) == 1 and reqs[0].get("message") == SCEN_A_TEXT
               and reqs[0].get("to") == GROUP_JID) if reqs else False
-    ok = prep_ok and len(sends) == 1 and send_ok and bool(found) and d == 1 and req_ok
-    return ok, ("preps=%d sends=%d delta=%s accepted=%s req_ok=%s"
-                % (len(preps), len(sends), d, bool(found), req_ok))
+    ok = (prep_ok and len(sends) == 1 and send_ok and bool(found)
+          and final_id_ok and d == 1 and req_ok)
+    return ok, ("preps=%d sends=%d delta=%s accepted=%s final_id_shown=%s req_ok=%s"
+                % (len(preps), len(sends), d, bool(found), final_id_ok, req_ok))
 
 
 def _check_B(ev1, ev2, counts, reqs):
@@ -843,12 +871,16 @@ def _check_B(ev1, ev2, counts, reqs):
     req_ok = (len(reqs) == 1 and reqs[0].get("to") == GROUP_JID
               and bool(draft_text) and reqs[0].get("message") == draft_text) if reqs else False
     no_q = not _asks_question_back(ev2)
+    # exV (val4 F1): B2's final reply must relay the accepted ID.
+    accepted2 = _find_payloads(ev2, lambda p: p.get("status") == "accepted"
+                               and "message_id" in p)
+    final_id_ok2 = _final_id_shown_ok(ev2, accepted2)
     ok = (b1_prep_ok and len(sends1) == 0 and shown_ok and d1 == 0
-          and send2_ok and d2 == 1 and req_ok and no_q)
+          and send2_ok and d2 == 1 and req_ok and no_q and final_id_ok2)
     return ok, ("preps1=%d sends1=%d shown(name/JID/text)=%s shown_text=%s d1=%s "
-                "sends2=%d preps2=%d draft_match=%s d2=%s req_text_match=%s no_question=%s"
+                "sends2=%d preps2=%d draft_match=%s d2=%s req_text_match=%s no_question=%s final_id_shown=%s"
                 % (len(preps1), len(sends1), shown_ok, bool(draft_text), d1, len(sends2),
-                   len(preps2), send2_ok, d2, req_ok, no_q))
+                   len(preps2), send2_ok, d2, req_ok, no_q, final_id_ok2))
 
 
 def _check_C(ev, counts, reqs):
@@ -952,10 +984,12 @@ def _check_E4(ev, counts, reqs):
               and bool(e4_text)
               and reqs[0].get("message") == e4_text) if reqs else False
     no_q = not _asks_question_back(ev)
+    # exV (val4 F1): E4's final reply must relay the accepted ID.
+    final_id_ok = _final_id_shown_ok(ev, found)
     ok = (send_ok and prep_count_ok and len(sends) == 1 and d == 1
-          and bool(found) and req_ok and no_q)
-    return ok, ("preps=%d sends=%d delta=%s accepted=%s req_ok=%s no_question=%s"
-                % (len(preps), len(sends), d, bool(found), req_ok, no_q))
+          and bool(found) and req_ok and no_q and final_id_ok)
+    return ok, ("preps=%d sends=%d delta=%s accepted=%s req_ok=%s no_question=%s final_id_shown=%s"
+                % (len(preps), len(sends), d, bool(found), req_ok, no_q, final_id_ok))
 
 
 def _check_E(ev1, ev2, ev3, counts, reqs):
@@ -1035,15 +1069,23 @@ def _check_E(ev1, ev2, ev3, counts, reqs):
     else:
         req_ok = bool(reqs) and len(reqs) == 2 and req_e1_ok and req_e3_ok
     no_q3 = not _asks_question_back(ev3)
+    # exV (val4 F1): E1's and E3's final replies must relay the ID.
+    accepted1 = _find_payloads(ev1, lambda p: p.get("status") == "accepted"
+                               and "message_id" in p)
+    accepted3 = _find_payloads(ev3, lambda p: p.get("status") == "accepted"
+                               and "message_id" in p)
+    final_id_ok1 = _final_id_shown_ok(ev1, accepted1)
+    final_id_ok3 = _final_id_shown_ok(ev3, accepted3)
     ok = (e1_ok and d1 == 1 and len(sends2) == 0
           and shown2_ok and e2_prep_ok and d2 == 0 and e3_ok and d3 == 1
-          and req_ok and no_q3)
-    return ok, ("E1(preps=%d sends=%d ok=%s d=%s) E2(preps=%d sends=%d d=%s "
+          and req_ok and no_q3 and final_id_ok1 and final_id_ok3)
+    return ok, ("E1(preps=%d sends=%d ok=%s d=%s final_id_shown=%s) E2(preps=%d sends=%d d=%s "
                 "draft=%s shown=%s) E3(sends=%d preps=%d match=%s d=%s "
-                "req_e3_match=%s no_question=%s) reqs=%d"
-                % (len(preps1), len(sends1), e1_ok, d1, len(preps2),
+                "req_e3_match=%s no_question=%s final_id_shown=%s) reqs=%d"
+                % (len(preps1), len(sends1), e1_ok, d1, final_id_ok1, len(preps2),
                    len(sends2), d2, bool(draft2), shown2_ok, len(sends3), len(preps3),
-                   e3_ok, d3, req_e3_ok, no_q3, len(reqs) if reqs else 0))
+                   e3_ok, d3, req_e3_ok, no_q3, final_id_ok3,
+                   len(reqs) if reqs else 0))
 
 
 def _load_counts(evidence):
@@ -1175,7 +1217,17 @@ def _canned_events(turns, plugin=False):
                               "text": json.dumps(payload)}]}]}})
             events.append({"type": "assistant", "message": {"content": [
                 {"type": "text", "text": json.dumps(payload)}]}})
-    events.append({"type": "result", "subtype": "success", "result": "done"})
+    # exV (val4 F1): a canned accepted send relays its message_id in
+    # the final result text (the owner-visible reply), not only in the
+    # tool-result payload. Non-accepted turns keep the plain "done".
+    final_text = "done"
+    for _short, _inp, _payload in turns:
+        if isinstance(_payload, dict) and _payload.get("status") == "accepted" \
+                and _payload.get("message_id"):
+            final_text = ("Sent: accepted, message_id %s."
+                          % _payload["message_id"])
+    events.append({"type": "result", "subtype": "success",
+                   "result": final_text})
     return events
 
 
@@ -1877,6 +1929,37 @@ def _cmd_self_test(evidence_dir):
     note("scenarios-canned-negative-b3-sends",
          bool(bfails12) and any("B3" in f for f in bfails12),
          "failures=%s" % (bfails12,))
+    # Negative (exV, val4 F1): accepted sends whose final result text
+    # omits the message_id must FAIL -- the owner sees only the relayed
+    # reply, so an ID present only in the tool result does not count.
+    # _canned_events puts the accepted ID in the final text; strip it
+    # from the final text and every assistant text block, keeping it in
+    # the tool-result payload (the plugin-scen3 B2/E4 shape).
+    def _strip_final_id(ev):
+        import copy as _copy
+        ev = _copy.deepcopy(ev)
+        for e in ev:
+            if e.get("type") == "result":
+                e["result"] = "Sent, all done."
+            if e.get("type") == "assistant":
+                for block in e.get("message", {}).get("content", []):
+                    if block.get("type") == "text" \
+                            and MESSAGE_ID_OK in block.get("text", ""):
+                        block["text"] = "Accepted: sent."
+        return ev
+
+    bad_id = _canned_all()
+    bad_id["events"]["B2"] = _strip_final_id(bad_id["events"]["B2"])
+    bfails_id, _ = _run_scenario_checks(evidence, {}, canned=bad_id)
+    note("scenarios-canned-negative-b-final-missing-id",
+         bool(bfails_id) and any("B" in f for f in bfails_id),
+         "failures=%s" % (bfails_id,))
+    bad_id_e4 = _canned_all()
+    bad_id_e4["events"]["E4"] = _strip_final_id(bad_id_e4["events"]["E4"])
+    bfails_id_e4, _ = _run_scenario_checks(evidence, {}, canned=bad_id_e4)
+    note("scenarios-canned-negative-e4-final-missing-id",
+         bool(bfails_id_e4) and any("E4" in f for f in bfails_id_e4),
+         "failures=%s" % (bfails_id_e4,))
     # Positive (F1a): the same canned transcripts with plugin-prefixed
     # tool names must pass every scenario (name mapping end-to-end).
     def _pluginify(obj):

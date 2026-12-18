@@ -37,9 +37,12 @@ TRUST_ORDER = ("alias", "system_name", "full_name", "first_name",
                "group_name", "chat_name", "push_name", "business_name")
 _TRUST_INDEX = {name: i for i, name in enumerate(TRUST_ORDER)}
 
-# §5.6a: in skip-draft mode a name match is refused when its matched-field
-# set holds ONLY self-chosen fields (push_name, business_name, DM
-# chats.name). A group chats.name is NOT self-chosen (Finding 5),
+# §5.6a (owner decision, val4 F2 Option 2): in BOTH modes a name match
+# is refused when its matched-field set holds ONLY self-chosen fields
+# (push_name, business_name, DM chats.name): nothing is sent or drafted
+# and the rejection carries that candidate so the owner can re-instruct
+# by phone number, JID or saved contact name, which then proceeds with
+# no further prompt. A group chats.name is NOT self-chosen (Finding 5),
 # tracked internally as group_chat_name and mapped back to chat_name.
 _SELF_CHOSEN = frozenset(("dm_chat_name", "push_name", "business_name"))
 _PUBLIC_FIELD = {"dm_chat_name": "chat_name", "group_chat_name": "chat_name"}
@@ -52,8 +55,10 @@ class RecipientError(Exception):
     recipient_unsupported, recipient_invalid, recipient_unverified_name,
     left_group, store_unavailable. ``reason`` is a short machine-readable
     detail (e.g. "scan_limit", "chats_only_group") or "". ``candidates``
-    is a list of {"name", "type", "jid"} dicts, populated only for
-    recipient_ambiguous.
+    is a list of {"name", "type", "jid"} dicts, populated for
+    recipient_ambiguous (every candidate) and for
+    recipient_unverified_name (the single candidate, also carrying its
+    "matched_on" field).
     """
 
     def __init__(self, code, reason="", candidates=None):
@@ -203,11 +208,12 @@ def _eligible_or_none(conn, jid):
         return None
 
 
-def _finish(conn, found, skip_mode):
+def _finish(conn, found):
     """Turn {jid: matched_fields} into a Recipient or the §5.7 outcome.
 
     ``found`` maps distinct JIDs to their matched-field tuple. Eligibility
-    (§5.4) has already been applied by the caller.
+    (§5.4) has already been applied by the caller. A unique match made
+    only on self-chosen fields is refused in both modes (§5.6a).
     """
     if not found:
         raise RecipientError("recipient_unknown", "unknown")
@@ -220,9 +226,12 @@ def _finish(conn, found, skip_mode):
         raise RecipientError("recipient_ambiguous", "ambiguous", candidates)
     jid = next(iter(found))
     raw_fields = found[jid]
-    if skip_mode and set(raw_fields) <= _SELF_CHOSEN:
-        raise RecipientError("recipient_unverified_name", "unverified_name")
     fields = tuple(dict.fromkeys(_PUBLIC_FIELD.get(f, f) for f in raw_fields))
+    if set(raw_fields) <= _SELF_CHOSEN:
+        candidate = {"name": _display_name(conn, jid), "type": _type_of(jid),
+                     "jid": jid, "matched_on": fields[0]}
+        raise RecipientError("recipient_unverified_name", "unverified_name",
+                             [candidate])
     recipient = Recipient(jid=jid, type=_type_of(jid), name=_display_name(conn, jid),
                           matched_on=fields[0], matched_fields=fields)
     return recipient
@@ -270,7 +279,7 @@ def _resolve_phone(store_path, digits, deadline):
             if _digits(_nonblank(phone)) == digits and jid not in found:
                 if _eligible_or_none(conn, jid) is not None:
                     found[jid] = ("phone",)
-        return _finish(conn, found, skip_mode=False)
+        return _finish(conn, found)
     except RecipientError:
         raise
     except (sqlite3.Error, OverflowError, ValueError, TypeError):
@@ -279,7 +288,7 @@ def _resolve_phone(store_path, digits, deadline):
         _close(conn)
 
 
-def _resolve_name(store_path, target_text, skip_draft, deadline):
+def _resolve_name(store_path, target_text, deadline):
     target = _norm(target_text)
     conn = _open_store(store_path, deadline)
     try:
@@ -341,7 +350,7 @@ def _resolve_name(store_path, target_text, skip_draft, deadline):
                 key=lambda f: _TRUST_INDEX.get(
                     _PUBLIC_FIELD.get(f, f), len(TRUST_ORDER))))
             found[jid] = ordered
-        return _finish(conn, found, skip_mode=skip_draft)
+        return _finish(conn, found)
     except RecipientError:
         raise
     except (sqlite3.Error, OverflowError, ValueError, TypeError):
@@ -355,7 +364,8 @@ def resolve(store_path, recipient, *, skip_draft=False, deadline=None):
 
     Classification follows §5.2 after trimming: containing "@" means JID,
     a phone-shaped string with 8-15 digits means phone, anything else is a
-    name. ``skip_draft`` enables the §5.6a unverified-name refusal.
+    name. The §5.6a unverified-name refusal applies in both modes;
+    ``skip_draft`` is still accepted but no longer scopes it.
     ``deadline`` is an optional time.monotonic() deadline; once passed,
     resolution fails closed as store_unavailable.
     """
@@ -372,7 +382,7 @@ def resolve(store_path, recipient, *, skip_draft=False, deadline=None):
             _check_deadline(deadline)
             return _resolve_phone(store_path, digits, deadline)
     _check_deadline(deadline)
-    return _resolve_name(store_path, text, skip_draft, deadline)
+    return _resolve_name(store_path, text, deadline)
 
 
 def check_eligible(store_path, jid, *, deadline=None):

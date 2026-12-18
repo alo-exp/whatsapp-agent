@@ -425,14 +425,25 @@ class PrepareTests(TrustedCase):
         self.assertEqual(self.journal_files(), [])
 
     def test_prepare_recipient_errors_no_draft(self):
+        cand = {"name": "Who Person", "type": "dm", "jid": DM_JID,
+                "matched_on": "push_name"}
         for code in ("recipient_unknown", "recipient_unsupported",
                      "recipient_invalid", "recipient_unverified_name",
                      "left_group", "store_unavailable"):
-            self.resolver.resolve_map["Who"] = RecipientError(code, "why")
+            # Owner decision (val4 F2 Option 2): the unverified
+            # rejection carries its candidate; the other codes do not.
+            cands = [cand] if code == "recipient_unverified_name" else None
+            self.resolver.resolve_map["Who"] = RecipientError(
+                code, "why", cands)
             payload, is_err = self.prepare(recipient="Who")
             self.assertTrue(is_err, payload)
             self.assertEqual(payload["code"], code, payload)
-            self.assertEqual(set(payload), {"status", "code", "reason"})
+            if code == "recipient_unverified_name":
+                self.assertEqual(set(payload),
+                                 {"status", "code", "reason", "candidates"})
+                self.assertEqual(payload["candidates"], [cand])
+            else:
+                self.assertEqual(set(payload), {"status", "code", "reason"})
         self.assertEqual(self.journal_files(), [])
 
     def test_prepare_skip_unverified_passed_through(self):
@@ -461,22 +472,24 @@ class PrepareTests(TrustedCase):
         self.assertTrue(any(c[:3] == ("resolve", "Pushy", True) for c in self.resolver.calls), self.resolver.calls)
 
     def test_prepare_skip_off_unverified_still_passes_flag_false(self):
-        # Companion (val3 F2 option a): skip-off behaviour is unchanged.
-        # prepare_message resolves with skip_draft=False, so a
-        # push-name-only recipient still prepares a draft and the owner
-        # sees matched_on/JID in it (section 5.6a draft-review case).
-        self.resolver.resolve_map["Pushy"] = Recipient(
-            jid=DM_JID, type="dm", name="Pushy Person",
-            matched_on="push_name", matched_fields=("push_name",))
+        # Owner decision (val4 F2 Option 2) supersedes the val3 F2
+        # companion above: prepare_message now resolves with
+        # skip_mode=True in BOTH modes, so a push-name-only recipient
+        # is refused with its candidate even with skip_draft off, and
+        # no draft is written. (Name kept for traceability.)
+        cand = {"name": "Pushy Person", "type": "dm", "jid": DM_JID,
+                "matched_on": "push_name"}
+        self.resolver.resolve_map["Pushy"] = RecipientError(
+            "recipient_unverified_name", "x", [cand])
         payload, is_err = self.call("prepare_message",
                                     {"recipient": "Pushy", "text": "hi"},
                                     settings=self.settings(skip=False))
-        self.assertFalse(is_err, payload)
-        self.assertEqual(payload["recipient"]["jid"], DM_JID)
-        self.assertEqual(payload["recipient"]["matched_on"], "push_name")
-        self.assertTrue(any(c[:3] == ("resolve", "Pushy", False) for c in self.resolver.calls), self.resolver.calls)
-        self.assertFalse(any(c[:3] == ("resolve", "Pushy", True) for c in self.resolver.calls), self.resolver.calls)
-        self.assertEqual(len(self.journal_files()), 1)
+        self.assertTrue(is_err, payload)
+        self.assertEqual(payload["code"], "recipient_unverified_name")
+        self.assertEqual(payload["candidates"], [cand])
+        self.assertTrue(any(c[:3] == ("resolve", "Pushy", True) for c in self.resolver.calls), self.resolver.calls)
+        self.assertFalse(any(c[:3] == ("resolve", "Pushy", False) for c in self.resolver.calls), self.resolver.calls)
+        self.assertEqual(self.journal_files(), [])
 
 
 # ================================================================= send happy / duplicate / intent

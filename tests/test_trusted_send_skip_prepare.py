@@ -1,12 +1,13 @@
-"""val3 F2 (triage option a): resolver-backed skip-on prepare guard.
+"""val3 F2 (triage option a) as amended by the owner (val4 F2 Option 2):
+resolver-backed prepare guard in BOTH modes.
 
 A temp wacli-schema WAL store holds one DM contact whose only name is
-its self-chosen push_name ("Bob"). With skip_draft on, prepare_message
-must refuse it as recipient_unverified_name and write no draft (the
-real wand_trusted_resolve guard, reached through the default
-resolver); with skip_draft off the same prepare succeeds for owner
-review. This proves the fix end-to-end instead of only through
-FakeResolver flags.
+its self-chosen push_name ("Bob"). With skip_draft on AND off,
+prepare_message must refuse it as recipient_unverified_name, carry the
+candidate {name, type, jid, matched_on}, and write no draft (the real
+wand_trusted_resolve guard, reached through the default resolver).
+This proves the fix end-to-end instead of only through FakeResolver
+flags.
 
 Never touches the real store/config/socket: the store and journal are
 temp dirs and prepare never connects to the fake daemon socket.
@@ -71,16 +72,25 @@ class SkipPrepareResolverBackedTests(TrustedCase):
         payload, is_err = self._prepare_real("Bob", skip=True)
         self.assertTrue(is_err, payload)
         self.assertEqual(payload["code"], "recipient_unverified_name", payload)
-        self.assertEqual(set(payload), {"status", "code", "reason"}, payload)
+        self.assertEqual(set(payload),
+                         {"status", "code", "reason", "candidates"}, payload)
+        self.assertEqual(payload["candidates"],
+                         [{"name": "Bob", "type": "dm", "jid": PUSH_JID,
+                           "matched_on": "push_name"}], payload)
         self.assertEqual(self.journal_files(), [])
         self.assertEqual(self.daemon.connections, 0)
 
     def test_skip_off_push_name_only_prepares_for_review(self):
+        # Owner decision (val4 F2 Option 2) supersedes the old val3 F2
+        # skip-off behaviour: the same refusal, with candidate, in
+        # skip-off mode too. (Test name kept for traceability.)
         payload, is_err = self._prepare_real("Bob", skip=False)
-        self.assertFalse(is_err, payload)
-        self.assertEqual(payload["recipient"]["jid"], PUSH_JID)
-        self.assertEqual(payload["recipient"]["matched_on"], "push_name")
-        self.assertEqual(len(self.journal_files()), 1)
+        self.assertTrue(is_err, payload)
+        self.assertEqual(payload["code"], "recipient_unverified_name", payload)
+        self.assertEqual(payload["candidates"],
+                         [{"name": "Bob", "type": "dm", "jid": PUSH_JID,
+                           "matched_on": "push_name"}], payload)
+        self.assertEqual(self.journal_files(), [])
         self.assertEqual(self.daemon.connections, 0)
 
 
