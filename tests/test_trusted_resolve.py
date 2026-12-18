@@ -411,9 +411,14 @@ class NameTests(StoreCase):
         self.assertEqual(r.matched_on, "chat_name")
 
     def test_dm_by_chat_name_only(self):
+        # Owner decision (val4 F2 Option 2): a DM matched only by its
+        # chat name (a self-chosen field) is refused in both modes.
         self.add_chat(DM1, "dm", "Chat Only DM")
-        r = self.resolve("chat only dm")
-        self.assertEqual((r.jid, r.matched_on), (DM1, "chat_name"))
+        err = self.assert_code("recipient_unverified_name", self.resolve,
+                               "chat only dm")
+        self.assertEqual(err.candidates,
+                         [{"name": "Chat Only DM", "type": "dm", "jid": DM1,
+                           "matched_on": "chat_name"}])
 
     def test_system_and_push_matched_on_system(self):
         self.add_contact(DM1, system="Sys Name", push="Sys Name")
@@ -434,11 +439,16 @@ class NameTests(StoreCase):
         self.assertEqual(r.matched_fields[0], "alias")
 
     def test_trust_order_chat_above_push_and_push_above_business(self):
-        self.add_contact(DM1, push="Target", business="Target")
-        self.add_chat(DM1, "dm", "Target")
-        self.assertEqual(self.resolve("target").matched_on, "chat_name")
         self.add_contact(DM2, push="BizTarget", business="BizTarget")
-        self.assertEqual(self.resolve("biztarget").matched_on, "push_name")
+        # Owner decision (val4 F2 Option 2): push/business-only matches
+        # are refused in both modes. The trusted address-book field
+        # still wins over push/business when present (matched_on).
+        err = self.assert_code("recipient_unverified_name", self.resolve,
+                               "biztarget")
+        self.assertEqual(err.candidates[0]["matched_on"], "push_name")
+        self.add_contact(DM1, push="Target", business="Target", full="Target")
+        self.add_chat(DM1, "dm", "Target")
+        self.assertEqual(self.resolve("target").matched_on, "full_name")
 
     def test_ambiguous_dm_name_candidates(self):
         self.add_contact(DM2, full="Dup Name")
@@ -531,9 +541,15 @@ class SkipDraftTests(StoreCase):
         self.add_contact(DM1, push="Pushy")
         err = self.assert_code("recipient_unverified_name", self.resolve,
                                "pushy", skip_draft=True)
-        self.assertEqual(err.candidates, [])
-        # Same input is fine with draft review.
-        self.assertEqual(self.resolve("pushy").matched_on, "push_name")
+        self.assertEqual(err.candidates,
+                         [{"name": "Pushy", "type": "dm", "jid": DM1,
+                           "matched_on": "push_name"}])
+        # Owner decision (val4 F2 Option 2): refused with skip off too.
+        err = self.assert_code("recipient_unverified_name", self.resolve,
+                               "pushy", skip_draft=False)
+        self.assertEqual(err.candidates[0]["matched_on"], "push_name")
+        # ... and by default (no skip_draft argument).
+        self.assert_code("recipient_unverified_name", self.resolve, "pushy")
 
     def test_business_and_chat_only_refused_in_skip_mode(self):
         self.add_contact(DM1, business="Bizzy", push="OtherPush")
@@ -543,7 +559,15 @@ class SkipDraftTests(StoreCase):
         self.add_chat(DM2, "dm", "Chatty")
         err = self.assert_code("recipient_unverified_name", self.resolve,
                                "chatty", skip_draft=True)
-        self.assertEqual(err.candidates, [])
+        # Display name follows _display_name order (push before chat).
+        self.assertEqual(err.candidates,
+                         [{"name": "OtherPush", "type": "dm", "jid": DM2,
+                           "matched_on": "chat_name"}])
+        # Both modes (owner decision, val4 F2 Option 2).
+        self.assert_code("recipient_unverified_name", self.resolve,
+                         "chatty", skip_draft=False)
+        self.assert_code("recipient_unverified_name", self.resolve,
+                         "bizzy", skip_draft=False)
 
     def test_mixed_push_and_full_allowed_in_skip_mode(self):
         self.add_contact(DM1, push="Mixed", full="Mixed")
@@ -583,8 +607,12 @@ class SkipDraftTests(StoreCase):
         self.add_chat(DM1, "dm", "Dm Chat Only")
         err = self.assert_code("recipient_unverified_name", self.resolve,
                                "dm chat only", skip_draft=True)
-        self.assertEqual(err.candidates, [])
-        self.assertEqual(self.resolve("dm chat only").matched_on, "chat_name")
+        self.assertEqual(err.candidates,
+                         [{"name": "Dm Chat Only", "type": "dm", "jid": DM1,
+                           "matched_on": "chat_name"}])
+        # Owner decision (val4 F2 Option 2): refused with skip off too.
+        self.assert_code("recipient_unverified_name", self.resolve,
+                         "dm chat only", skip_draft=False)
 
     def test_group_name_allowed_in_skip_mode(self):
         self.add_group(GRP1, name="Skip Group")
