@@ -25,6 +25,33 @@ class Journal:
         except (OSError, ValueError):
             return False
 
+    def read(self, name, maximum):
+        """Read one pinned record (mirrors wand_group_text._read_at checks).
+
+        Fail-closed like _read_at: regular file, owner uid, nlink 1, no
+        group/other permission bits, at most ``maximum`` bytes, journal
+        still current. Raises FileNotFoundError when absent, ValueError
+        when present but untrusted or oversize.
+        """
+        if not self.is_current() or not name or Path(name).name != name or name in {".", ".."}:
+            raise ValueError("The pinned journal or record name changed.")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077):
+                raise ValueError("Untrusted journal record.")
+            data = stream.read(maximum + 1)
+        if len(data) > maximum or not self.is_current():
+            raise ValueError("Untrusted journal record.")
+        return data
+
+    def unlink(self, name):
+        """Remove one record by name inside the pinned journal (dir_fd)."""
+        if not self.is_current() or not name or Path(name).name != name or name in {".", ".."}:
+            raise ValueError("The pinned journal or record name changed.")
+        os.unlink(name, dir_fd=self.fd)
+
     def create(self, name, record):
         if not self.is_current() or not name or Path(name).name != name or name in {".", ".."}:
             raise ValueError("The pinned journal or record name changed.")

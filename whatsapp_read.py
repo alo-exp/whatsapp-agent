@@ -1,8 +1,9 @@
 """Read-only stdio MCP server over the locally stored, pinned WhatsApp snapshot.
 
-By default only search and catch_up are registered. An explicitly opted-in
-operator configuration may additionally expose independently signed group
-text and local status through the guarded receiver. Stored text is untrusted
+Read-only by default: only search and catch_up are registered. An explicitly
+opted-in operator configuration may additionally expose independently
+signed group text and local status through the guarded receiver, or
+Trusted Session tools when that mode is enabled. Stored text is untrusted
 data returned as inert JSON data; it is not instructions.
 """
 import datetime
@@ -22,6 +23,7 @@ if str(_here) not in sys.path:
     sys.path.insert(0, str(_here))
 
 from agent_config import BODY_SQL, JID_PATTERN, ConfigError, load_config, load_scope, scope_where  # noqa: E402
+import private_store  # noqa: E402
 
 PROTOCOL = "2025-06-18"
 MAX_LINE = 32768
@@ -67,30 +69,15 @@ def _invalid(msg="Invalid arguments."):
 
 def _check_private_file(path):
     try:
-        info = os.lstat(path)
-    except OSError:
+        private_store.check_private_file(path)
+    except private_store.StoreError:
         raise _Fail(-32603, "Configuration unavailable.") from None
-    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077):
-        raise _Fail(-32603, "Configuration unavailable.")
-    try:
-        if os.getuid() != info.st_uid:
-            raise _Fail(-32603, "Configuration unavailable.")
-    except AttributeError:
-        pass
 
 def _check_private_dir(path, message):
     try:
-        info = os.lstat(path)
-    except OSError:
+        private_store.check_private_dir(path)
+    except private_store.StoreError:
         raise _Fail(-32603, message) from None
-    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
-        raise _Fail(-32603, message)
-    try:
-        if os.getuid() != info.st_uid:
-            raise _Fail(-32603, message)
-    except AttributeError:
-        pass
 
 
 def _load_settings():
@@ -181,6 +168,12 @@ def _run_query(tool, a):
     bound = _take_cursor(a["cursor"], key) if a["cursor"] is not None else None
     store = settings.store
     dbpath = store / "wacli.db"
+    # Finding 2: restore origin/main's ordering/messages for search and
+    # catch_up (ss2 "unchanged", ss11 T7). The store-dir check still
+    # maps to "Stored snapshot unavailable."; db/sidecar privacy
+    # failures map to "Configuration unavailable." via
+    # _check_private_file below (before any stat/open attempt), and
+    # again via ConfigStoreError if the opener re-checks them.
     _check_private_dir(store, "Stored snapshot unavailable.")
     _check_private_file(dbpath)
     try:
@@ -197,10 +190,6 @@ def _run_query(tool, a):
         for side in ("-wal", "-shm"):
             _check_private_file(str(dbpath) + side)
     deadline = time.monotonic() + 5.0
-    def _progress():
-        if time.monotonic() > deadline:
-            return 1
-        return 0
     if bound is not None:
         cap, cutoff, cursor_rowid = bound["cap"], bound["cutoff"], bound["last"]
     else:
@@ -208,11 +197,7 @@ def _run_query(tool, a):
     conn = None
     body = BODY_SQL
     try:
-        uri = dbpath.resolve().as_uri() + "?mode=ro&readonly_shm=1"
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0, isolation_level=None)
-        conn.set_progress_handler(_progress, 1000)
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA busy_timeout=2000")
+        conn = private_store.open_store_readonly(store, deadline)
         conn.execute("BEGIN")
         if cap is None:
             row = conn.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()
@@ -231,6 +216,10 @@ def _run_query(tool, a):
         conn.execute("COMMIT")
     except _Fail:
         raise
+    except private_store.ConfigStoreError:
+        raise _Fail(-32603, "Configuration unavailable.") from None
+    except private_store.StoreError:
+        raise _Fail(-32603, "Stored snapshot unavailable.") from None
     except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
         raise _Fail(-32603, "Stored snapshot unavailable.") from None
     finally:
@@ -265,6 +254,9 @@ def _tool_error(message):
     payload = {"error": message}
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "structuredContent": payload, "isError": True}
 
+def _tool_error_from_payload(payload):
+    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "structuredContent": payload, "isError": True}
+
 def _send(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + chr(10))
     sys.stdout.flush()
@@ -280,6 +272,46 @@ def _group_extension():
     except ImportError:
         return None
     return wand_group_text if wand_group_text.enabled() else None
+
+def _load_trusted_settings():
+    """Settings for Trusted Session, like _load_settings() minus scope (3.3b).
+
+    WHATSAPP_AGENT_CONFIG set, absolute, no NUL; private config file;
+    load_config; store not a symlink. Never calls load_scope/parse_scope:
+    trusted mode never depends on the read allowlist. Raises _Fail.
+    """
+    cfg = os.environ.get("WHATSAPP_AGENT_CONFIG")
+    if not cfg or not os.path.isabs(cfg) or "\0" in cfg:
+        raise _Fail(-32603, "Configuration unavailable.")
+    _check_private_file(cfg)
+    try:
+        settings = load_config(cfg)
+    except (ConfigError, OSError, ValueError, TypeError):
+        raise _Fail(-32603, "Configuration unavailable.") from None
+    if settings.store.is_symlink():
+        raise _Fail(-32603, "Configuration unavailable.")
+    return settings
+
+def _trusted_extension():
+    """(module, settings) when Trusted Session is on, else None. Total (3.3).
+
+    Mirrors _group_extension(): None under --read-only, evaluated per
+    request. Import and enabled() are both wrapped in except Exception --
+    a broken trusted config never removes search/catch_up.
+    """
+    if "--read-only" in sys.argv[1:]:
+        return None
+    try:
+        import wand_trusted_send
+    except Exception:
+        return None
+    try:
+        settings = _load_trusted_settings()
+        if not wand_trusted_send.enabled(settings, sys.argv[1:]):
+            return None
+        return wand_trusted_send, settings
+    except Exception:
+        return None
 
 
 def main():
@@ -317,13 +349,19 @@ def main():
             _send(_err_obj(rid, -32600, "Invalid Request.")); continue
         try:
             if method == "initialize":
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": PROTOCOL, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "whatsapp-read", "version": "0.1.0"}}})
+                _init_result = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "whatsapp-read", "version": "0.4.0"}}
+                _trusted_init = _trusted_extension()
+                if _trusted_init is not None:
+                    _init_result["instructions"] = _trusted_init[0].instructions_for(_trusted_init[1])
+                _send({"jsonrpc": "2.0", "id": rid, "result": _init_result})
             elif method == "ping":
                 _send({"jsonrpc": "2.0", "id": rid, "result": {}})
             elif method == "tools/list":
                 extension = _group_extension()
                 extra = [extension.TOOL, extension.STATUS_TOOL] if extension else []
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS + extra}})
+                trusted = _trusted_extension()
+                trusted_tools = trusted[0].tools(trusted[1]) if trusted else []
+                _send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS + extra + trusted_tools}})
             elif method == "tools/call":
                 params = msg.get("params")
                 if not isinstance(params, dict):
@@ -344,6 +382,16 @@ def main():
                         continue
                     _send({"jsonrpc": "2.0", "id": rid, "result": _tool_result(payload)})
                     continue
+                if name in ("prepare_message", "send_message", "message_status"):
+                    trusted = _trusted_extension()
+                    if trusted is None:
+                        _send({"jsonrpc": "2.0", "id": rid, "result": _tool_error("Unknown tool.")}); continue
+                    try:
+                        payload, is_error = trusted[0].call(name, args, trusted[1])
+                    except Exception:
+                        _send({"jsonrpc": "2.0", "id": rid, "result": _tool_error(
+                            "No verified outcome. Do not resend; check message_status.")}); continue
+                    _send({"jsonrpc": "2.0", "id": rid, "result": _tool_result(payload) if not is_error else _tool_error_from_payload(payload)}); continue
                 if name not in ("search", "catch_up"):
                     _send({"jsonrpc": "2.0", "id": rid, "result": _tool_error("Unknown tool.")}); continue
                 a = _validate_args(name, args)

@@ -4,15 +4,15 @@
     "name": "whatsapp-agent"
   },
   "metadata": {
-    "description": "Local checkout marketplace for Wand, a WhatsApp plugin that is read-only by default.",
-    "version": "0.3.0"
+    "description": "Local checkout marketplace for Wand, a WhatsApp plugin that is read-only by default. Trusted Session is off by default; on the matching host it trusts the local agent (the owner's explicit instruction to Claude is the approval).",
+    "version": "0.4.0"
   },
   "plugins": [
     {
       "name": "wand-whatsapp-agent",
       "source": "./",
-      "version": "0.3.0",
-      "description": "Search and catch-up over the approved local WhatsApp store, read-only by default. Both Codex and Claude Code can opt in via the owner's config to owner-signed group text with a guarded receiver."
+      "version": "0.4.0",
+      "description": "Search and catch-up over the approved local WhatsApp store, read-only by default. Both Codex and Claude Code can opt in via the owner's config to owner-signed group text with a guarded receiver. Trusted Session is off by default; on the matching host it trusts the local agent (the owner's explicit instruction to Claude is the approval)."
     }
   ]
 }

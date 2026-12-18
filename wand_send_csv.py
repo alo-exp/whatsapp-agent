@@ -259,6 +259,23 @@ def verified_preflight(args, settings, identity, sender_digest, prefix, env):
     return {"status": "preflight_unverified"}
 
 
+def parse_isoformat(text):
+    # Python 3.9 fromisoformat only accepts 3- or 6-digit fractions and no
+    # 'Z'; normalise the fraction to 6 digits (truncating, never rounding)
+    # and expand a trailing 'Z' so 3.11+ behaviour is preserved.
+    match = re.fullmatch(r"(.*T\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?(.*)", text, re.DOTALL)
+    if match is None:
+        raise ValueError("Invalid isoformat string: {!r}".format(text))
+    head, fraction, tail = match.groups()
+    if fraction is None:
+        normalised = head + tail
+    else:
+        normalised = head + "." + (fraction + "000000")[:6] + tail
+    if normalised.endswith("Z"):
+        normalised = normalised[:-1] + "+00:00"
+    return datetime.fromisoformat(normalised)
+
+
 def file_digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -313,7 +330,7 @@ def validate_recovery(raw, to, lid, store, digest, original, terminal, *, now, l
         link["legacy_previous_approval_digest"] = proof["previous_approval_digest"]
         marker, mark_stat = read_private_snapshot(store / ".last-send-at", 256)
         marker_digest = file_digest(marker)
-        timestamp = datetime.fromisoformat(marker.decode("ascii").strip().replace("Z", "+00:00"))
+        timestamp = parse_isoformat(marker.decode("ascii").strip())
         if (timestamp.utcoffset() is None or timestamp.timestamp() >= old_stat.st_mtime
                 or mark_stat.st_mtime_ns >= old_stat.st_mtime_ns):
             raise ValueError("The previous upload boundary cannot be ruled out.")

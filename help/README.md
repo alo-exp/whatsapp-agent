@@ -1,6 +1,6 @@
 # WhatsApp Agent: user help
 
-WhatsApp Agent helps an approved reviewer catch up on selected WhatsApp conversations. It gathers review batches from an existing linked-device store. It does not send replies, mark chats read, run on a powered-off computer, or decide which chats to monitor. It does not add a schedule by itself.
+WhatsApp Agent helps an approved reviewer catch up on selected WhatsApp conversations. It gathers review batches from an existing linked-device store. By default it sends no replies, mark chats read, run on a powered-off computer, or decide which chats to monitor, and it does not add a schedule by itself. Trusted Session is off by default; only when the owner enables it can Wand send through the stock receiver socket, and then only on the owner's explicit instruction to Claude.
 
 - [Get started and review a batch](GETTING-STARTED.md)
 - [Troubleshooting and common questions](TROUBLESHOOTING.md)

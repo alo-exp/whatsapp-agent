@@ -3,6 +3,8 @@
 .env.*
 agent-config.json
 *private*
+!private_store.py
+!tests/test_private_store.py
 *.db
 *.db-*
 *.sqlite*
