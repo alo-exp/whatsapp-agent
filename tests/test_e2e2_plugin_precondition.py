@@ -71,7 +71,7 @@ def _cli(events):
             [PY, "-B", str(HELPER), "check-precondition",
              str(path), CHECKOUT],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            universal_newlines=True)
+            universal_newlines=True, timeout=10)
         return proc.returncode, proc.stdout or ""
 
 
@@ -153,6 +153,36 @@ class PluginPreconditionCliTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("PRECONDITION FAILED:", out)
         self.assertIn("no_credential", out)
+
+
+class BoundedHelperInvocationTests(unittest.TestCase):
+    """exP regression: _cli must bound the helper subprocess wait.
+
+    The 2026-12-18 macOS CI cancellations never reached a runner
+    (runner_id 0, no steps -- hosted-runner acquisition failure),
+    but _cli's unbounded subprocess.run would hang the whole suite
+    forever if the helper ever stalled. A sleeper standing in for
+    the helper must be cut off by timeout, well before it exits.
+    """
+
+    def test_cli_helper_hang_is_bounded_by_timeout(self):
+        import time as _time
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            sleeper = Path(td) / "sleeper_helper.py"
+            sleeper.write_text(
+                "import time\ntime.sleep(15)\n", encoding="utf-8")
+            saved = globals()["HELPER"]
+            globals()["HELPER"] = str(sleeper)
+            try:
+                start = _time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _cli([_init(GOOD_PLUGINS), GOOD_RESULT])
+                elapsed = _time.monotonic() - start
+            finally:
+                globals()["HELPER"] = saved
+        self.assertLess(elapsed, 15,
+                        "helper wait was not bounded below its "
+                        "natural completion (%.1fs)" % elapsed)
 
 
 class PluginScenariosScriptTests(unittest.TestCase):
