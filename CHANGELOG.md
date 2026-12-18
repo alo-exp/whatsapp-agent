@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 - 2026-12-18
+
+- Let the Claude Code plugin entry point opt in to group-text sending exactly like Codex: the shipped Claude manifest no longer forces `--read-only`. The opt-in still comes only from the owner's config (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy), and every send still needs the owner's Ed25519 signature verified by the receiver. The only safeguard is that signature, not Claude's permission prompt — do not allowlist `send_group_text` in Claude permissions. A globally set `WHATSAPP_AGENT_CONFIG` makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools. Send semantics are unchanged.
+- Add independently signed, opt-in group text to the MCP (`send_group_text` / `group_text_status`): one exact message per separately owner-signed approval, verified group and membership version, full preview by default (no-preview only as a separate opt-in), spent-approval journaling, and no automatic retries or generic sending. Group text is isolated from the legacy guarded CSV transport, with live authority revocation when the canonical config, signer policy, or allowlist changes.
+- Add the source-only signed guarded receiver candidate: a governed supervisor handoff with pinned policy/journal/authority descriptors and one shared receiver journal, building on the pinned strict CSV transport (strict delivery phases, no-send preflight, one-time expiring approvals, formula rejection, and hash-bound recovery).
+- Add operator-approved Wand private CSV delivery and a bounded local archive reader: exact document receipts, pinned archive passes to store identity, and operator-approved group resolution for isolated archive jobs.
+- Document Wand setup, scope, and troubleshooting, and clarify that the archive CLI requires the source checkout. The v0.2.0 marketplace listing remains retired; existing installations do not auto-upgrade.
+
 ## 0.2.0
 
 - Add guided configuration for an existing private receiver store and approved allowlist. Validate the snapshot schema without reading messages and never overwrite an existing config.

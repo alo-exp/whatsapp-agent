@@ -52,13 +52,13 @@ Filesystem permissions and a single trusted OS account are the boundary. A confi
 
 This design prioritizes preserving review state and refusing uncertain actions over constant availability. Sleep, upstream schema changes, ambiguous connection evidence, authentication or storage faults can block processing. State and retained packet files grow with usage; retention/compaction, multi-consumer delivery and exhaustive history reconciliation are not provided. The [runbook](RUNBOOK.md) describes recovery without erasing evidence.
 
-## Read-only WhatsApp MCP plugin (Codex + Claude Code)
+## WhatsApp MCP plugin (Codex + Claude Code)
 
-The repository packages one stdio MCP server, `whatsapp-read`, for both hosts. It exposes `search` and `catch_up`. Each tool call requires valid local configuration, the pinned allowlist, and an available store.
+The repository packages one stdio MCP server, `whatsapp-read`, for both hosts. By default it exposes only `search` and `catch_up`. When the owner's config explicitly opts in (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy), either host can additionally expose `send_group_text` and `group_text_status` through the guarded receiver; every send still requires the owner's Ed25519 signature verified by the receiver. The only safeguard is that signature — not Claude's permission prompt — so do not allowlist `send_group_text` in Claude permissions. A globally set `WHATSAPP_AGENT_CONFIG` makes every Claude session on that machine send-capable once the config opts in; `--read-only` remains a kill switch that hides the send tools. Each read tool call requires valid local configuration, the pinned allowlist, and an available store.
 
 ```
 Codex / Claude Code (host)
-  |  stdio MCP, tools: search, catch_up
+  |  stdio MCP, tools: search, catch_up (plus, only on owner-config opt-in: send_group_text, group_text_status)
 whatsapp_read.py  (python3 -I -B <plugin-root>/whatsapp_read.py)
   |  WHATSAPP_AGENT_CONFIG -> operator-private absolute config (outside Git)
 agent_config.py + pinned allowlist -> read-only SQLite over approved chats only
@@ -68,6 +68,6 @@ local SQLite store used by the existing wacli receiver
 
 - Each tool call opens a read-only SQLite transaction against the local store. The receiver controls freshness. A WAL-mode read uses the receiver-created WAL and shared-memory files and fails closed if they are unavailable or lack owner-only permissions.
 - Continue in the same server session with the cursor from the preceding page. A continuation retains its original time cutoff and upper row bound. Collector checkpoints, pending packets, and acknowledgments belong to the existing `fixed-monitor.py` owner workflow.
-- The operator pins the allowlist outside the model context. The server revalidates it on every read and applies the approved IDs before returning excerpts. The host receives stored message text as untrusted data. Only the two read tools are registered.
+- The operator pins the allowlist outside the model context. The server revalidates it on every read and applies the approved IDs before returning excerpts. The host receives stored message text as untrusted data. By default only the two read tools are registered; the group-text tools register only on the explicit owner-config opt-in above.
 
 Each host resolves the same server script relative to its installed plugin directory. Both local marketplaces live in this checkout. See the [plugin setup guide](../help/PLUGINS.md).

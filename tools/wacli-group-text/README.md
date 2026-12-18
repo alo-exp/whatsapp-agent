@@ -29,8 +29,8 @@ CGO_ENABLED=1 CGO_CFLAGS=-Wno-error=missing-braces go build -tags sqlite_fts5 \
   -o ../wacli-wand-group-text ./cmd/wacli
 ```
 
-The end-to-end test reads the shipped Codex MCP manifest and launches its
-actual Python stdio command with synthetic configuration. The test uses the
+The end-to-end test reads the shipped Codex and Claude MCP manifests and
+launches their actual Python stdio commands with synthetic configuration. The test uses the
 actual guarded Unix socket, signature checks and journal, but its transport
 and directory are synthetic. It does not connect a real receiver or send.
 
@@ -50,8 +50,15 @@ version gate and two-descriptor handoff; do not change their executable or
 consents just to update the Python supervisor. A .4 candidate never starts
 under CSV-only or combined configuration. Stock and the separate direct CSV
 path remain unchanged, except they must not compete with an active guarded
-receiver. The shipped Claude manifest forces read-only mode; only the Codex
-entry point is qualified for group-text sending.
+receiver. Both the Codex and Claude entry points can opt in the same way:
+the opt-in comes only from the owner's config
+(`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy),
+and every send still needs the owner's Ed25519 signature verified by the
+receiver. There is no host permission-prompt safeguard — do not allowlist
+`send_group_text` in Claude permissions. Setting `WHATSAPP_AGENT_CONFIG`
+globally makes every Claude session on that machine send-capable once the
+config opts in. `--read-only` remains a kill switch that hides the send
+tools even with an opted-in config.
 
 The independently reviewed guarded receiver policy retains its existing
 journal identity, account, and public key. Add `group_text` containing
