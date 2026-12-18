@@ -38,6 +38,14 @@ class GuardedCSVReceiver:
 
 
 @dataclass(frozen=True)
+class TrustedSession:
+    enabled: bool
+    host_uuid_sha256: str
+    journal_dir: Path
+    skip_draft: bool = False
+
+
+@dataclass(frozen=True)
 class Settings:
     store: Path
     wacli: str
@@ -49,6 +57,7 @@ class Settings:
     expected_groups: Optional[int] = None
     expected_direct_chats: Optional[int] = None
     guarded_csv_receiver: Optional[GuardedCSVReceiver] = None
+    trusted_session: Optional[TrustedSession] = None
     config_source: Optional[Path] = field(default=None, compare=False)
     config_sha256: Optional[str] = field(default=None, compare=False)
 
@@ -101,7 +110,7 @@ def parse_config(raw, *, allow_archive_job=False):
         raise ConfigError('Configuration unavailable or malformed.') from None
     required = {'store', 'wacli', 'allowlist', 'allowlist_sha256',
                 'monitoring_dir', 'acknowledgment_owner'}
-    optional = {'storage_limit_bytes', 'expected_groups', 'expected_direct_chats', 'guarded_csv_receiver'}
+    optional = {'storage_limit_bytes', 'expected_groups', 'expected_direct_chats', 'guarded_csv_receiver', 'trusted_session'}
     if isinstance(data, dict) and 'archive_job_only' in data:
         if not allow_archive_job or data['archive_job_only'] is not True:
             raise ConfigError('Archive-job configuration cannot be used here.')
@@ -157,9 +166,29 @@ def parse_config(raw, *, allow_archive_job=False):
                     or real_store in real_inbox.parents):
                 raise ConfigError("Owner approval inbox must be outside the source directory and paired store.")
         guarded = GuardedCSVReceiver(policy, value['policy_sha256'], value['receiver_sha256'], inbox)
+    trusted = None
+    if 'trusted_session' in data:
+        value = data['trusted_session']
+        tkeys = {'enabled', 'host_uuid_sha256', 'journal_dir'}
+        if (not isinstance(value, dict) or not tkeys <= value.keys()
+                or value.keys() - tkeys - {'skip_draft'}
+                or type(value['enabled']) is not bool
+                or not isinstance(value['host_uuid_sha256'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', value['host_uuid_sha256'])
+                or ('skip_draft' in value and type(value['skip_draft']) is not bool)):
+            raise ConfigError('Invalid trusted session configuration.')
+        journal_dir = _absolute(value['journal_dir'])
+        real_journal = _resolved(journal_dir)
+        if real_journal == source or source in real_journal.parents:
+            raise ConfigError('Trusted journal must be outside the source directory.')
+        if real_journal == real_store:
+            raise ConfigError('Trusted journal must not equal the store directory.')
+        trusted = TrustedSession(value['enabled'], value['host_uuid_sha256'], journal_dir,
+                                 value.get('skip_draft', False))
     return Settings(store=store, wacli=wacli, allowlist=allowlist,
                     allowlist_sha256=sha.lower(), monitoring_dir=monitoring,
                     acknowledgment_owner=owner, storage_limit_bytes=budget, guarded_csv_receiver=guarded,
+                    trusted_session=trusted,
                     **counts)
 
 def load_scope(settings):

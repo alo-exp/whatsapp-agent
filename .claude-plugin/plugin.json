@@ -1,10 +1,10 @@
 {
   "name": "wand-whatsapp-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": {
     "name": "whatsapp-agent"
   },
-  "description": "Search and catch-up over the approved local WhatsApp store, read-only by default. Both Codex and Claude Code can opt in, via the owner's config, to owner-signed group text with a guarded receiver; every send still needs the owner's Ed25519 signature verified by the receiver. No network MCP.",
+  "description": "Search and catch-up over the approved local WhatsApp store, read-only by default. Both Codex and Claude Code can opt in, via the owner's config, to owner-signed group text with a guarded receiver; signed-mode sends still need the owner's Ed25519 signature verified by the receiver. Trusted Session is off by default; on the matching host it trusts the local agent (the owner's explicit instruction to Claude is the approval). No network MCP.",
   "mcpServers": {
     "whatsapp-read": {
       "command": "python3",

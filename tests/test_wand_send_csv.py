@@ -341,3 +341,26 @@ class DeliveryTests(unittest.TestCase):
             term.write_text('{"status":"not_uploaded","code":"local_gate_failed"}\n')
             with self.assertRaises(ValueError):
                 check({"kind":"structured-before-upload", "terminal_sha256":digest(term)})
+
+    def test_isoformat_fraction_parsing(self):
+        from datetime import datetime, timedelta, timezone
+        from wand_send_csv import parse_isoformat
+        utc = timezone.utc
+        cases = (
+            ("2025-01-01T12:00:00Z", datetime(2025, 1, 1, 12, tzinfo=utc)),
+            ("2025-01-01T12:00:00.1Z", datetime(2025, 1, 1, 12, 0, 0, 100000, tzinfo=utc)),
+            ("2025-01-01T12:00:00.12+00:00", datetime(2025, 1, 1, 12, 0, 0, 120000, tzinfo=utc)),
+            ("2025-01-01T12:00:00.123+05:30",
+             datetime(2025, 1, 1, 12, tzinfo=timezone(timedelta(hours=5, minutes=30))).replace(microsecond=123000)),
+            ("2025-01-01T12:00:00.123456789+00:00", datetime(2025, 1, 1, 12, 0, 0, 123456, tzinfo=utc)),
+            ("2025-01-01T12:00:00.123456789Z", datetime(2025, 1, 1, 12, 0, 0, 123456, tzinfo=utc)),
+            ("2025-01-01T12:00:00+00:00", datetime(2025, 1, 1, 12, tzinfo=utc)),
+            ("2025-01-01T12:00:00", datetime(2025, 1, 1, 12)),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(parse_isoformat(text), expected)
+        for text in ("not-a-date", "2025-01-01T12:00:00.123456789+00:00junk"):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    parse_isoformat(text)

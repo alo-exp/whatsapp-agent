@@ -143,5 +143,122 @@ class ConfigTests(unittest.TestCase):
             api.load_config(self.write(monitoring_dir=str(store / 'linked' / 'monitoring')))
 
 
+
+class TrustedSessionConfigTests(unittest.TestCase):
+    """Spec section 3.1-3.2 / T0: optional trusted_session block."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.path = self.root / 'config.json'
+        self.value = {
+            'store': str(self.root / 'store'),
+            'wacli': '/usr/local/bin/wacli',
+            'allowlist': str(self.root / 'scope.json'),
+            'allowlist_sha256': 'a' * 64,
+            'monitoring_dir': str(self.root / 'store' / 'monitoring-private'),
+            'acknowledgment_owner': 'primary',
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def api(self):
+        self.assertIsNotNone(importlib.util.find_spec('agent_config'),
+                             'Generic configuration loading is missing')
+        return importlib.import_module('agent_config')
+
+    def block(self, **over):
+        block = {'enabled': True, 'host_uuid_sha256': 'b' * 64,
+                 'journal_dir': str(self.root / 'store' / 'trusted-journal')}
+        block.update(over)
+        return block
+
+    def write(self, trusted='ABSENT', **changes):
+        value = dict(self.value, **changes)
+        if trusted != 'ABSENT':
+            value['trusted_session'] = trusted
+        self.path.write_text(json.dumps(value))
+        return self.path
+
+    def test_absent_block_defaults_none_and_existing_config_loads(self):
+        settings = self.api().load_config(self.write())
+        self.assertIsNone(settings.trusted_session)
+
+    def test_valid_block_parses_with_skip_draft_default_false(self):
+        settings = self.api().load_config(self.write(self.block()))
+        trusted = settings.trusted_session
+        self.assertIsNotNone(trusted)
+        self.assertIs(trusted.enabled, True)
+        self.assertEqual(trusted.host_uuid_sha256, 'b' * 64)
+        self.assertEqual(trusted.journal_dir, self.root / 'store' / 'trusted-journal')
+        self.assertIs(trusted.skip_draft, False)
+
+    def test_skip_draft_true_parses(self):
+        settings = self.api().load_config(self.write(self.block(skip_draft=True)))
+        self.assertIs(settings.trusted_session.skip_draft, True)
+
+    def test_enabled_false_loads(self):
+        settings = self.api().load_config(self.write(self.block(enabled=False)))
+        self.assertIs(settings.trusted_session.enabled, False)
+
+    def test_journal_dir_subdirectory_inside_store_accepted(self):
+        for journal in (self.root / 'store' / 'trusted-journal',
+                        self.root / 'store' / 'nested' / 'journal',
+                        self.root / 'elsewhere' / 'trusted-journal'):
+            with self.subTest(journal=str(journal)):
+                settings = self.api().load_config(
+                    self.write(self.block(journal_dir=str(journal))))
+                self.assertEqual(settings.trusted_session.journal_dir, journal)
+
+    def test_extra_subkey_rejected(self):
+        with self.assertRaises(self.api().ConfigError):
+            self.api().load_config(self.write(self.block(unexpected=True)))
+
+    def test_wrong_types_rejected(self):
+        api = self.api()
+        cases = [
+            self.block(enabled=1), self.block(enabled='true'), self.block(enabled=None),
+            self.block(host_uuid_sha256='B' * 64), self.block(host_uuid_sha256='b' * 63),
+            self.block(host_uuid_sha256='g' * 64), self.block(host_uuid_sha256=7),
+            self.block(skip_draft=1), self.block(skip_draft='yes'),
+            self.block(journal_dir='relative/journal'), self.block(journal_dir=7),
+            self.block(journal_dir=''),
+            'not-a-dict', ['enabled'], None, 42,
+        ]
+        for block in cases:
+            with self.subTest(block=repr(block)[:60]):
+                with self.assertRaises(api.ConfigError):
+                    api.load_config(self.write(block))
+
+    def test_missing_required_subkey_rejected(self):
+        api = self.api()
+        for missing in ('enabled', 'host_uuid_sha256', 'journal_dir'):
+            with self.subTest(missing=missing):
+                block = self.block()
+                del block[missing]
+                with self.assertRaises(api.ConfigError):
+                    api.load_config(self.write(block))
+
+    def test_journal_dir_inside_source_tree_rejected(self):
+        api = self.api()
+        source = Path(api.__file__).resolve().parent
+        for journal in (source, source / 'trusted-journal', source / 'deep' / 'journal'):
+            with self.subTest(journal=str(journal)):
+                with self.assertRaises(api.ConfigError):
+                    api.load_config(self.write(self.block(journal_dir=str(journal))))
+
+    def test_journal_dir_equal_to_store_rejected_directly_and_via_symlink(self):
+        api = self.api()
+        store = self.root / 'store'
+        store.mkdir(mode=0o700)
+        with self.assertRaises(api.ConfigError):
+            api.load_config(self.write(self.block(journal_dir=str(store))))
+        alias = self.root / 'store-alias'
+        alias.symlink_to(store, target_is_directory=True)
+        with self.assertRaises(api.ConfigError):
+            api.load_config(self.write(self.block(journal_dir=str(alias))))
+
+
 if __name__ == '__main__':
     unittest.main()

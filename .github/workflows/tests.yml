@@ -29,6 +29,24 @@ jobs:
       - name: Offline synthetic tests
         run: python3 -m unittest discover -s tests -v
 
+  # Spec section 11 T8: the pinned CLT Python 3.9 leg. /usr/bin/python3 is
+  # the macOS system interpreter (3.9.x), not setup-python's default.
+  # Known pre-existing failure in this leg until fixed separately:
+  # tests/test_wand_send_csv.py hits a Python 3.9 fromisoformat
+  # nanosecond error (present on main); left visible, not weakened.
+  macos-system-python-tests:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System Python version
+        run: /usr/bin/python3 --version
+      - name: Offline synthetic tests (system python3, spec T8)
+        continue-on-error: false
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
   preview-tests:
     strategy:
       fail-fast: false

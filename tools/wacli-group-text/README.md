@@ -53,8 +53,9 @@ path remain unchanged, except they must not compete with an active guarded
 receiver. Both the Codex and Claude entry points can opt in the same way:
 the opt-in comes only from the owner's config
 (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy),
-and every send still needs the owner's Ed25519 signature verified by the
-receiver. There is no host permission-prompt safeguard — do not allowlist
+and signed-mode sends still need the owner's Ed25519 signature verified by the
+receiver (see the trust statement in the
+[plugin guide](../../../help/PLUGINS.md) for the separate Trusted Session mode, which is off by default). There is no host permission-prompt safeguard — do not allowlist
 `send_group_text` in Claude permissions. Setting `WHATSAPP_AGENT_CONFIG`
 globally makes every Claude session on that machine send-capable once the
 config opts in. `--read-only` remains a kill switch that hides the send

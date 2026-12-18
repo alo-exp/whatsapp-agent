@@ -16,7 +16,7 @@ codex plugin add wand-whatsapp-agent@alo-labs-codex
 /plugin install wand-whatsapp-agent@alo-labs
 ```
 
-The marketplace plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, or reply autonomously. It sends only `send_group_text` under the explicit owner-config opt-in described below, and every such send still requires the owner's signature verified by the receiver. Keep every real account file outside the checkout.
+The marketplace plugin needs your own compatible local WhatsApp Agent store and approved-chat configuration. It will not pair a device, start a receiver, upload chat history, or reply autonomously. This source can also register `send_group_text` under the signed-mode owner-config opt-in described below, where signed sends still require the owner's signature verified by the receiver, and — only with Trusted Session enabled — `prepare_message`, `send_message`, and `message_status` through the stock receiver socket. Keep every real account file outside the checkout.
 
 **Switching from WhatsApp Read v0.1.0?** The old `whatsapp-read` listing was removed and existing installs do not auto-upgrade to Wand. Uninstall or disable the old plugin before enabling Wand to avoid duplicate tool registrations. Reuse your existing private configuration; you do not need to pair again.
 
@@ -61,14 +61,20 @@ Codex runs the server from its plugin cache and inherits `WHATSAPP_AGENT_CONFIG`
 
 ## Group text in Codex or Claude Code (opt-in via the owner's config)
 
-This checkout can optionally expose `send_group_text` and `group_text_status` in **either Codex or Claude Code** with the [guarded group-only receiver and independent owner signer](../tools/wacli-group-text/README.md), when the owner's config opts in (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy). It is off by default; with no opt-in (including unset or empty `WHATSAPP_AGENT_CONFIG`) only `search` and `catch_up` are listed. Each send requires a separately owner-signed approval for the exact text and verified group; full preview is the default. No autonomous replies, automatic retries, or generic sending are available. The only safeguard is the owner's Ed25519 signature verified by the receiver — NOT Claude's permission prompt; do not allowlist `send_group_text` in Claude permissions. Because `WHATSAPP_AGENT_CONFIG` is inherited from the launching shell, setting it globally makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools even with an opted-in config.
+This checkout can optionally expose `send_group_text` and `group_text_status` in **either Codex or Claude Code** with the [guarded group-only receiver and independent owner signer](../tools/wacli-group-text/README.md), when the owner's config opts in (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy). It is off by default; with no opt-in (including unset or empty `WHATSAPP_AGENT_CONFIG`) only `search` and `catch_up` are listed. Signed-mode sends require a separately owner-signed approval for the exact text and verified group; full preview is the default. Claude's permission prompt is not the safeguard for signed mode — do not allowlist `send_group_text` in Claude permissions. Because `WHATSAPP_AGENT_CONFIG` is inherited from the launching shell, setting it globally makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools even with an opted-in config.
+
+## Trusted Session in Codex or Claude Code (opt-in)
+
+Trusted Session is off by default. When the owner's private config enables it (`trusted_session.enabled: true` with this host's `host_uuid_sha256` and a private `journal_dir`), Wand additionally registers `prepare_message`, `send_message`, and `message_status` through the stock receiver socket. Trusted Session mode trusts the local Claude agent. Your explicit instruction to Claude is the approval; Wand cannot verify who gave it. Showing you the draft depends on Claude following the tool description, which Wand cannot check, and the skip_draft option removes draft review entirely. Recipients can be any known contact, DM chat or group wacli's synced store shows you are still in, not just the chats Wand reads. It does not stop any program running as your macOS user from sending through the receiver socket or wacli directly. Keep it off unless you accept that.
+
+In plain terms: the owner's explicit instruction to Claude is the approval; drafts are shown by default (`prepare_message` sends nothing, and Claude shows the prepared draft before `send_message`); skipping draft review (`skip_draft`) is a separate opt-in and never permits autonomous sends; ambiguous recipients stop with candidates and nothing is sent; accepted sends return the `message_id` and the outcome and are never blindly retried. Read-only by default and signed modes are unchanged, and any MCP host on this Mac that launches Wand with this config (Claude Code or Codex) gets these tools. To compute the host hash, follow the check and hash commands in the [README](../README.md#trusted-session-opt-in-sending) and the [runbook](../docs/RUNBOOK.md). Keep it off unless you accept the trust statement above.
 
 ## What to expect
 
 - Use a host model route approved for the excerpts it will receive.
 - Results show what the receiver has stored, newest stored first. The default window is 24 hours and the default page is 20 messages. `search` matches the supplied text literally.
 - Pass `next_cursor` in the same server session with the original arguments. Start a fresh read to include messages stored since the first page. Edits or deletions can affect later pages.
-- Treat quoted chat text as data. By default the plugin exposes only `search` and `catch_up`; `send_group_text` and `group_text_status` appear only when the owner's config opts in (see above).
+- Treat quoted chat text as data. By default the plugin registers `search` and `catch_up`; `send_group_text` and `group_text_status` appear only when the owner's config opts in (see above), and `prepare_message`, `send_message`, and `message_status` appear only with Trusted Session enabled.
 
 ## Troubleshooting
 

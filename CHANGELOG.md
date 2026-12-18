@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0 - 2026-12-18
+
+- Add opt-in Trusted Session sending (`prepare_message` / `send_message` / `message_status`) through the stock receiver socket: the owner's explicit instruction to Claude is the approval, drafts are shown by default, `skip_draft` is a separate opt-in that never permits autonomous sends, ambiguous recipients stop with candidates, and outcomes return the `message_id` and are never blindly retried. Trusted Session is off by default, trusts the local agent, and does not enforce approval against arbitrary same-user shell access; read-only and signed modes are unchanged. Any MCP host on this Mac that launches Wand with this config (Claude Code or Codex) gets these tools.
+- Document the host-hash check and hash commands in the README and runbook, rewrite the security statements that predated Trusted Session, and note that the strict-CSV lane and the stock receiver socket are mutually exclusive.
+
 ## 0.3.0 - 2026-12-18
 
 - Let the Claude Code plugin entry point opt in to group-text sending exactly like Codex: the shipped Claude manifest no longer forces `--read-only`. The opt-in still comes only from the owner's config (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy), and every send still needs the owner's Ed25519 signature verified by the receiver. The only safeguard is that signature, not Claude's permission prompt — do not allowlist `send_group_text` in Claude permissions. A globally set `WHATSAPP_AGENT_CONFIG` makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools. Send semantics are unchanged.

@@ -11,7 +11,25 @@
 | Review older messages retained locally | [Wand archive CLI](help/PLUGINS.md#review-one-approved-chats-stored-archive) from the current source checkout |
 | Review incoming messages in batches | [Local monitor](docs/REFERENCE.md), with one designated reviewer |
 
-**The default plugin is read-only in both Codex and Claude Code.** It does not pair devices, send or reply to messages, schedule alerts, or change the collector’s cursor. This source also has an [experimental group-text option](tools/wacli-group-text/README.md) that **both hosts can opt in to via the owner's config** (`guarded_csv_receiver.text_approval_inbox` plus the `group_text` policy). It is off by default, requires the dedicated guarded receiver, and every send still needs the owner's Ed25519 signature for the exact message, verified by the receiver — that signature, not Claude's permission prompt, is the safeguard; do not allowlist `send_group_text` in Claude permissions. Setting `WHATSAPP_AGENT_CONFIG` globally makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools. It has been tested only with synthetic fixtures and cannot reply autonomously.
+**The plugin is read-only by default in both Codex and Claude Code.** It does not pair devices, schedule alerts, or change the collector's cursor. Trusted Session is off by default: when the owner enables it in the private config and this host matches the configured host hash, Wand additionally exposes `prepare_message`, `send_message`, and `message_status` through the stock receiver socket. Trusted Session mode trusts the local Claude agent. Your explicit instruction to Claude is the approval; Wand cannot verify who gave it. Showing you the draft depends on Claude following the tool description, which Wand cannot check, and the skip_draft option removes draft review entirely. Recipients can be any known contact, DM chat or group wacli's synced store shows you are still in, not just the chats Wand reads. It does not stop any program running as your macOS user from sending through the receiver socket or wacli directly. Keep it off unless you accept that. The owner's explicit instruction to Claude is the approval, and drafts are shown by default: `prepare_message` sends nothing, and Claude shows the prepared draft (recipient name, JID, and text) before `send_message` unless you dictated the exact text and told Claude to send it. Skipping draft review (`skip_draft`) is a separate opt-in and never permits autonomous sends: a send still needs your explicit instruction to Claude or an automation you explicitly pre-approved in Claude. The by-default read-only and signed modes are unchanged: with Trusted Session off by default consumers see only `search` and `catch_up`, and signed group text still requires the owner's Ed25519 signature for the exact message verified by the guarded receiver — that signature, not Claude's permission prompt, is the safeguard for signed mode; do not allowlist `send_group_text` in Claude permissions. Ambiguous recipients stop with candidates and nothing is sent. Accepted sends return the `message_id` and the outcome, and are never blindly retried: after an uncertain outcome, check `message_status` and report to the owner instead of sending again. Any MCP host on this Mac that launches Wand with this config (Claude Code or Codex) gets these tools. Setting `WHATSAPP_AGENT_CONFIG` globally makes every Claude session on that machine send-capable once the config opts in. `--read-only` remains a kill switch that hides the send tools.
+
+## Trusted Session (opt-in sending)
+
+Trusted Session is off by default. To enable it, add a `trusted_session` block to your private agent config with `enabled: true`, a `journal_dir` outside the checkout, and `host_uuid_sha256` set to the hash of this Mac's platform UUID. `skip_draft` stays false unless you separately opt in to skipping draft review. Leaving the block out, setting `enabled: false`, or passing `--read-only` keeps the trusted tools unlisted; read-only by default and signed modes are unchanged.
+
+On this Mac, first run the check command — it must print `1` (exactly one UUID match); if it prints anything else, do not enable Trusted Session:
+
+```sh
+printf '%s\n' "$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice | sed -nE 's/^[[:space:]]*"IOPlatformUUID" = "([0-9A-Fa-f-]{36})"$/\1/p' | wc -l | tr -d ' ')"
+```
+
+Then compute the host hash and copy the output into `host_uuid_sha256`:
+
+```sh
+/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice | sed -nE 's/^[[:space:]]*"IOPlatformUUID" = "([0-9A-Fa-f-]{36})"$/\1/p' | tr a-f A-F | tr -d '\n' | shasum -a 256 | cut -d' ' -f1
+```
+
+The hash command prints a value even when nothing matched (the empty-string hash when there is no match), which is why the check must print `1` first and the hash must match this host or the tools stay unlisted. Link previews are disabled for trusted sends. See [SECURITY.md](SECURITY.md), the [runbook](docs/RUNBOOK.md), and [plugin help](help/PLUGINS.md) for the full trust statement.
 
 ## Quick start
 

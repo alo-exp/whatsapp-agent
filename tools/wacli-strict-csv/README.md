@@ -3,7 +3,7 @@
 Wand's opt-in local CSV path needs an isolated, specifically reviewed
 wacli v0.20.0 build. This is not a receiver upgrade, marketplace prerequisite,
 or new pairing. Never replace the receiver executable with this candidate.
-It is not part of the read-only plugin distribution.
+It is not part of the plugin distribution. The strict-CSV lane and the stock receiver socket are mutually exclusive: strict CSV also refuses while `<store>/.send.sock` is present, which Trusted Session uses — so enable at most one of them per store.
 
 ## Reproduce and qualify
 
