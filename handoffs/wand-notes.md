@@ -82,7 +82,8 @@ None right now. The next ones (real test send; enabling the live config) are ask
 | Folder | What it holds | Copied back how | Rebuild |
 |---|---|---|---|
 | `~/projects/optimax/.scratch/wand-e2e-20261218` | Launch dir: briefs, launch scripts, sandboxes, reports, raw event logs | `wand-private/scripts/sync-artefacts.sh` copies the text files (no `*.events.jsonl`) into `wand-private/runs-20261218/` | Recreate the dir and copy the `T-*.sh`, `*.sb` and brief files back from `wand-private/runs-20261218/` |
-| `…/wand-e2e-20261218/prof`, `…/profE` | Pi profiles: `auth.json`, `models.json` (holds an API key), sessions | **Never copied** (keys). Only `settings.json` is copied as `pi-profile-templates/*.settings.json` | Copy an existing working Pi profile dir, then replace `settings.json` with the template |
+| `…/wand-e2e-20261218/prof`, `…/profE` | Pi profiles: `auth.json`, `models.json` (holds an API key), sessions | **Never copied** (keys). Only `settings.json` is copied, to `wand-private/runs-20261218/pi-profile-templates/{prof,profE}.settings.json` | Copy an existing working Pi profile dir, then replace `settings.json` with the template |
+| `~/projects/optimax/live-test-076/c4run/ladder/extract.py` | Report extractor that every launch template passes to `pirun --report` (no secrets) | `sync-artefacts.sh` copies it to `wand-private/scripts/ext/extract.py` | Copy it back to that path, or point `--report` in the templates at the copy |
 | `~/.local/state/pirun/slots/` | Launcher slot locks | Not needed | Recreated by `pirun` |
 | `~/.omniroute/storage.sqlite` | Served-model proof (`call_logs`) | Queried read-only by `served-proof.sh` | Managed by OmniRoute; not rebuilt by us |
 | `~/.wacli-pilot/` | Live WhatsApp store, receiver socket, session | **Never copied; never read by helpers** | Owner-only |
